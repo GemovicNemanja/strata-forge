@@ -1244,10 +1244,17 @@ The run has two passes:
    ``serve.stderr.log`` are moved to ``logs/<system>/`` under the run's staging
    directory: every server appends to those two files and a run reads the dtype it
    served from the first line there, so each server, the judge's included, must
-   start with logs of its own. Before another model loads (the next system's or the
-   judge's), the run waits up to 180 s for the accelerator memory in use to fall back
-   within 1 GiB of what it was before the first model loaded, and fails naming the
-   system if it does not; a machine that reports no memory is not waited on. Each system's
+   start with logs of its own (a log that cannot be moved, on a full disk say, is
+   left behind rather than failing the run or hiding its error). After a model server
+   (a chat system) exits and before another model loads (the next system's or the
+   judge's), the run waits up to 180 s for the memory of its own GPUs (those
+   ``CUDA_VISIBLE_DEVICES`` names, passed to ``nvidia-smi --id``, or every GPU when
+   it is unset) to fall back within 1 GiB of what it was just before that server
+   loaded. If it does not, the run emits a ``Warning:`` phase and goes on: the next
+   server checks its own memory as it starts and is the authority, and stopping would
+   discard everything generated. A scoring engine runs in this process and is
+   released there, so it is not waited on; a reading with any ``[N/A]`` value, or on
+   a machine that reports none, is unknown and is not waited on. Each system's
    ``results.parquet`` and ``manifest.json`` are copied as they finish, and then all
    of them are pushed in ONE commit to ``outputs/<system>/results.parquet`` and
    ``outputs/<system>/manifest.json``. A row whose generation failed stays in the
@@ -1293,9 +1300,9 @@ finishes.
 ``models_in_order(spec)`` lists every model the run loads, in load order, as
 ``ModelLoad`` records (``role`` ``generate`` or ``judge``, ``system``, ``model_id``,
 ``commit``, ``engine``, the requested ``dtype`` and ``tensor_parallel_size``): each
-generated system's, then the judge's. Only one is loaded at a time, and the run
-waits for each one's memory to come back before the next, so a memory estimate is
-the largest of them, not their sum.
+generated system's, then the judge's. Only one is loaded at a time, and after a
+model server the run waits for its memory to come back before the next, so a memory
+estimate is the largest of them, not their sum.
 
 **Progress** is one stream. Every event carries ``pipeline_pass`` in its metrics
 (``1`` = generate, ``2`` = score; ``PIPELINE_PASSES`` names them), except the final

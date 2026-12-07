@@ -1029,10 +1029,10 @@ def test_a_failed_generation_leaves_no_evidence_of_its_own_as_the_runs(
     assert _Hub.commits == []
 
 
-def _readings(monkeypatch: pytest.MonkeyPatch, values: list[float]) -> list[float]:
-    seen: list[float] = []
+def _readings(monkeypatch: pytest.MonkeyPatch, values: list[float | None]) -> list[float | None]:
+    seen: list[float | None] = []
 
-    def _read() -> float:
+    def _read() -> float | None:
         value = values[min(len(seen), len(values) - 1)]
         seen.append(value)
         return value
@@ -1043,31 +1043,102 @@ def _readings(monkeypatch: pytest.MonkeyPatch, values: list[float]) -> list[floa
     return seen
 
 
-def test_the_next_model_waits_for_the_last_ones_memory(
+def _phases(events: list[dict[str, Any]]) -> list[str]:
+    return [e["message"] for e in events if e["kind"] == "phase"]
+
+
+def test_the_next_model_waits_for_the_last_servers_memory_from_just_before_it_loaded(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Before the first model, then held for two looks, then back within the slack.
-    seen = _readings(monkeypatch, [1000.0, 30000.0, 30000.0, 1500.0])
+    # The first server: 1000 MB before it loads, held for two looks, then back. The second
+    # server's baseline is taken again just before it loads (a co-tenant now holds 20 GB more),
+    # and the run waits only for what that server held.
+    seen = _readings(monkeypatch, [1000.0, 30000.0, 30000.0, 1500.0, 21000.0, 21500.0])
+    _, events = _run(_grade_spec(systems=_two_graded_systems()), env["tmp"])
+    assert env["order"] == [
+        ("generate", "org/cand"),
+        ("generate", "org/second"),
+        ("judge", "org/judge"),
+    ]
+    assert seen == [1000.0, 30000.0, 30000.0, 1500.0, 21000.0, 21500.0]
+    assert not any(m.startswith("Warning") for m in _phases(events))
+
+
+def test_memory_that_never_comes_back_warns_and_the_next_server_decides(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Holding the run would discard everything generated; the next model server checks its own
+    memory as it starts, so the run warns and goes on."""
+    _readings(monkeypatch, [1000.0, 30000.0])
+    _baseline_outputs(env)
+    destination, events = _run(_grade_spec(), env["tmp"])
+    assert destination.startswith("u/evals@")
+    assert env["order"] == [("generate", "org/cand"), ("judge", "org/judge")]
+    warnings = [m for m in _phases(events) if m.startswith("Warning")]
+    assert len(warnings) == 1
+    assert "candidate's model server" in warnings[0]
+
+
+def test_an_in_process_scorer_is_never_waited_on(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scoring engine runs in this process and holds a CUDA context while it lives: its memory
+    is released in-process, and comparing against it would only make a valid run wait."""
+    seen = _readings(monkeypatch, [1000.0, 30000.0])
     systems = [
         {"generate": _classify()},
         {"generate": {**_classify("second", "org/second"), "model_revision": SHA_MODEL_2}},
     ]
     _run(_label_spec(systems), env["tmp"])
-    assert env["order"] == [("generate", "org/cand"), ("generate", "org/second")]
-    # One reading before, three while waiting between the two; none after the last, since the
-    # evaluation runner loads no model.
-    assert len(seen) == 4
+    assert seen == []
 
 
-def test_memory_that_is_never_released_stops_the_run_before_the_next_model(
+def test_memory_is_read_on_the_runs_own_gpus_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+    answers = {"value": "1000\n2000\n"}
+
+    def _smi(args: list[str]) -> str | None:
+        calls.append(args)
+        return answers["value"]
+
+    monkeypatch.setattr(ge, "_nvidia_smi", _smi)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    assert ge._memory_in_use() == 3000.0  # pyright: ignore[reportPrivateUsage]
+    assert calls[-1][0] == "--id=2,3"
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "MIG-4f1c2a3b-0000-1111-2222-333344445555")
+    ge._memory_in_use()  # pyright: ignore[reportPrivateUsage]
+    assert calls[-1][0] == "--id=MIG-4f1c2a3b-0000-1111-2222-333344445555"
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+    ge._memory_in_use()  # pyright: ignore[reportPrivateUsage]
+    assert not calls[-1][0].startswith("--id")
+    # No GPU for this run, or a name nvidia-smi would not take: unknown, and nothing is asked.
+    asked = len(calls)
+    for visible in ("", "-1", "0;rm"):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+        assert ge._memory_in_use() is None  # pyright: ignore[reportPrivateUsage]
+    assert len(calls) == asked
+    # A GPU that does not report its memory makes the whole reading unknown, never a smaller sum.
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+    answers["value"] = "1000\n[N/A]\n"
+    assert ge._memory_in_use() is None  # pyright: ignore[reportPrivateUsage]
+    answers["value"] = ""
+    assert ge._memory_in_use() is None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_log_that_cannot_be_moved_never_fails_the_run_or_hides_its_error(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _readings(monkeypatch, [1000.0, 30000.0])
+    def _full(*_: Any, **__: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ge.shutil, "move", _full)
     _baseline_outputs(env)
-    with pytest.raises(RunError, match="candidate's model held was not released"):
+    destination, _ = _run(_grade_spec(), env["tmp"])
+    assert destination.startswith("u/evals@")
+    env["failing"] = {("org/cand", i) for i in range(_N)}
+    _Hub.commits.clear()
+    with pytest.raises(RunError, match="no usable output"):
         _run(_grade_spec(), env["tmp"])
-    assert env["order"] == [("generate", "org/cand")]  # the judge never started
-    assert _Hub.commits == []
 
 
 # ------------------------------------------------------------------ labels a run can read

@@ -65,7 +65,9 @@ to `dev`; cutting a release renames that heading to the version and its date (se
   `pipeline_pass` (1 generate, 2 score), one `start` counted over every generated system, and the
   scorer's `end` unchanged. Each generation's receipt and failed-row record are cleared and its
   model server's logs set aside whether it succeeds or fails, so the judge records its own served
-  dtype; before the next model loads the run waits for the last one's GPU memory to come back. A
+  dtype. After a model server exits and before the next model loads, the run waits for its own
+  GPUs' memory (by `CUDA_VISIBLE_DEVICES`) to return to the level measured just before that server
+  loaded, and warns and goes on when it does not. A
   generated gold-label system's labels and logit columns are checked against the declared labels
   at spec load. `models_in_order` lists each model the run loads (role, commit, engine, dtype,
   tensor-parallel size), one at a time, for a memory estimate. The existing runners, their specs

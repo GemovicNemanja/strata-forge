@@ -16,8 +16,9 @@ gold split. Each system's outputs come from one of two sources:
 
 The run has two passes:
 
-1. **Generate.** The generated systems run one at a time, in the order listed. Before another
-   model loads, the run waits for the accelerator memory the last one held to come back. Each
+1. **Generate.** The generated systems run one at a time, in the order listed. After a model
+   server exits and before another model loads, the run waits for the GPU memory it held to
+   come back (and warns, then goes on, when it does not). Each
    system's results file and manifest are kept on the machine (its model server's logs are set
    aside, so every server, the judge's included, reads only its own), and
    then all of them are pushed in ONE commit to the run's private output repo, at
@@ -63,8 +64,12 @@ token is refused before anything is generated.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
+import os
+import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -104,7 +109,6 @@ from strata_forge.pipelines.inference_runner import (
 )
 from strata_forge.prompts.compiled import PromptBuildError
 from strata_forge.storage import HFHubClient
-from strata_forge.training.hardware import sample_gpu
 from strata_forge.training.progress import RUN_STAGES, JsonlProgressWriter, ProgressEvent
 
 if TYPE_CHECKING:
@@ -158,13 +162,18 @@ _LABEL_RESERVED = frozenset({"id_column", "row_limit"})
 _GRADER_RESERVED = frozenset({"n", "row_limit"})
 #: The column prefix a scoring engine writes each label's logit under.
 _SCORED_LOGIT_PREFIX = "logit_"
-#: After a model is released, how long the run waits for the accelerator memory it held to come
-#: back before it starts the next one, and how often it looks.
+#: After a model server exits, how long the run waits for the GPU memory it held to come back
+#: before it starts the next one, and how often it looks.
 _RELEASE_TIMEOUT_S = 180.0
 _RELEASE_POLL_S = 2.0
-#: Memory above the level measured before the first model that still counts as released (MB): a
-#: driver's own context and what an allocator keeps.
+#: Memory above the level measured just before the server loaded that still counts as released
+#: (MB): a driver's own context and what an allocator keeps.
 _RELEASE_SLACK_MB = 1024.0
+#: How long one ``nvidia-smi`` reading may take; a wedged driver must not hold the run.
+_SMI_TIMEOUT_S = 5.0
+#: A GPU as ``CUDA_VISIBLE_DEVICES`` names it (an index, a UUID or a MIG UUID), passed on to
+#: ``nvidia-smi --id`` only in this shape.
+_GPU_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9:/._-]*")
 #: Where each model server's logs are set aside, under the run's staging directory.
 _LOGS_DIR = "logs"
 
@@ -529,9 +538,9 @@ class ModelLoad(BaseModel):
 
 def models_in_order(spec: GenerateEvalSpec) -> tuple[ModelLoad, ...]:
     """Every model the run loads, in the order it loads them: each generated system's, then the
-    judge's for a graded run. The run releases each model, and waits for the accelerator memory it
-    held to come back, before it loads the next, so a memory estimate is the largest of them,
-    never their sum."""
+    judge's for a graded run. The run releases each model before it loads the next (and, after a
+    model server, waits for the GPU memory it held to come back), so a memory estimate is the
+    largest of them, never their sum."""
     models = [
         ModelLoad(
             role="generate",
@@ -811,39 +820,82 @@ def _set_aside(staging: Path, name: str) -> None:
     logs = staging / _LOGS_DIR / name
     for log in (SERVE_STDOUT_LOG, SERVE_STDERR_LOG):
         source = workdir / log
-        if source.exists():
-            logs.mkdir(parents=True, exist_ok=True)
-            shutil.move(source, logs / log)
+        # A full disk or a permission error loses a log, never the run or the error it ended on.
+        with contextlib.suppress(OSError):
+            if source.exists():
+                logs.mkdir(parents=True, exist_ok=True)
+                shutil.move(source, logs / log)
+
+
+def _nvidia_smi(args: list[str]) -> str | None:
+    """``nvidia-smi``'s answer to ``args``, or ``None`` when the machine cannot give one in time.
+
+    A child that will not die after its kill is abandoned rather than waited on: a wedged driver
+    must not hold the run.
+    """
+    binary = shutil.which("nvidia-smi")
+    if binary is None:
+        return None
+    try:
+        proc = subprocess.Popen(  # noqa: S603 - resolved binary, checked arguments, no shell
+            [binary, *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+        )
+    except OSError, ValueError:
+        return None
+    try:
+        stdout, _ = proc.communicate(timeout=_SMI_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.communicate(timeout=1.0)
+        return None
+    return stdout if proc.returncode == 0 else None
 
 
 def _memory_in_use() -> float | None:
-    """The accelerator memory in use on the machine (MB), or ``None`` when it cannot be read."""
-    return sample_gpu().get("gpu_mem_used_mb")
+    """The GPU memory in use on this run's own GPUs (MB), or ``None`` when it is unknown.
 
-
-async def _wait_for_release(before: float | None, system: str) -> None:
-    """Wait until the memory ``system``'s model held has come back, before the next model loads.
-
-    A model server's processes are signalled and reaped when its run ends, but the driver frees
-    their memory on its own time; a server started before then sees too little and fails, or
-    sizes its cache to what is left. ``before`` is the memory in use before the first model
-    loaded; no reading means there is nothing to wait on.
+    The run's GPUs are the ones ``CUDA_VISIBLE_DEVICES`` names (every GPU when it is unset), the
+    ones its model servers start on, so a job on another GPU or MIG slice is never counted. A
+    reading with any value the GPU does not report (``[N/A]``) is unknown, not a smaller sum.
     """
-    if before is None:
-        return
+    args = ["--query-gpu=memory.used", "--format=csv,noheader,nounits"]
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is not None:
+        ids = [part.strip() for part in visible.split(",") if part.strip()]
+        if not ids or not all(_GPU_ID_RE.fullmatch(gpu) for gpu in ids):
+            return None  # no GPU for this run ("", "-1"), or a name nvidia-smi would not take
+        args.insert(0, f"--id={','.join(ids)}")
+    raw = _nvidia_smi(args)
+    if raw is None:
+        return None
+    used: list[float] = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            used.append(float(line.strip()))
+        except ValueError:
+            return None
+    return sum(used) if used else None
+
+
+async def _wait_for_release(before: float) -> bool:
+    """Wait for the GPU memory a model server held to come back; ``False`` if it did not in time.
+
+    A server's processes are signalled and reaped when its run ends, but the driver frees their
+    memory on its own time; a server started before then sees too little and fails, or sizes its
+    cache to what is left. ``before`` is the run's GPUs' memory just before that server loaded. A
+    reading that turns unknown ends the wait: there is nothing left to compare.
+    """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _RELEASE_TIMEOUT_S
     while True:
         used = await asyncio.to_thread(_memory_in_use)
         if used is None or used <= before + _RELEASE_SLACK_MB:
-            return
+            return True
         if loop.time() >= deadline:
-            msg = (
-                f"the accelerator memory {system}'s model held was not released within "
-                f"{_RELEASE_TIMEOUT_S:.0f} s ({used:.0f} MB in use, {before:.0f} MB before the "
-                "first model loaded), so the next model was not started"
-            )
-            raise RunError(msg)
+            return False
         await asyncio.sleep(_RELEASE_POLL_S)
 
 
@@ -891,10 +943,15 @@ async def _execute(
             )
 
     staging = results_dir(spec.run_id, name=_STAGING_DIR_NAME)
-    before = await asyncio.to_thread(_memory_in_use)
     files: dict[str, Path] = {}
     for index, generation in enumerate(generations):
         progress.next_system()
+        # Only a model server (a chat system) is waited on, and only when another model loads
+        # after it (the next system's, or the judge's); a scoring engine runs in this process and
+        # is released below. The baseline is taken just before this server loads.
+        serves = generation.hyperparams.engine == "vllm_chat"
+        follows = index + 1 < len(generations) or spec.grading is not None
+        before = await asyncio.to_thread(_memory_in_use) if serves and follows else None
         try:
             results = Path(
                 await inference_runner._execute(  # pyright: ignore[reportPrivateUsage]
@@ -905,10 +962,16 @@ async def _execute(
             await asyncio.to_thread(_set_aside, staging, generation.name)
         files.update(await asyncio.to_thread(_keep, results, staging, generation.name))
         await asyncio.to_thread(_release_accelerator_memory)
-        if index + 1 < len(generations) or spec.grading is not None:
-            # Another model loads next: this system's, or the judge's.
+        if before is not None:
             async with ticking_phase(phase, "Waiting for GPU memory to be released", stage="run"):
-                await _wait_for_release(before, generation.name)
+                released = await _wait_for_release(before)
+            if not released:
+                # The next model server checks its own memory as it starts, and is the authority.
+                phase(
+                    f"Warning: the GPU memory {generation.name}'s model server held was not "
+                    f"released within {_RELEASE_TIMEOUT_S:.0f} s; starting the next model anyway",
+                    stage="run",
+                )
     async with ticking_phase(phase, "Uploading the generated outputs to the Hub", stage="run"):
         commit = await _push_outputs(spec, files, hf_token)
 
