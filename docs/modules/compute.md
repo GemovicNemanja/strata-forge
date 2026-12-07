@@ -1186,6 +1186,139 @@ criterion ids, an id may not be ``cases``, ``graded`` or ``coverage``, start wit
 them could overwrite another figure or make a key ambiguous. The machine needs
 ``strata-forge[serving,scoring,storage,hf]`` and a GPU for the judge.
 
+### Generate, then score (`generate_eval_runner`)
+
+``python -m strata_forge.pipelines.generate_eval_runner`` is one evaluation run that
+produces the outputs it scores. It composes three runners and changes none of them:
+the batch-inference runner generates, and the evaluation runner or the LLM grader
+scores, exactly as they would score files a user supplied. Its spec
+(``GenerateEvalSpec``) pins the gold split (``dataset_id``, a 40-hex
+``dataset_commit_sha``, ``dataset_config``, ``split``), names a required private
+``output_repo_id``, and carries exactly one of:
+
+- ``evaluation`` (gold labels): ``settings``, every ``EvalSettings`` field but
+  ``predictions`` and ``compare_to``, and ``systems``, the candidate first.
+- ``grading`` (graded): ``settings``, every ``GradeSettings`` field but ``outputs``,
+  and ``systems``, the candidate first.
+
+So the settings a control plane keeps for a suite are the settings the run scores
+with. Each system is one of two sources:
+
+- ``generate``: a ``SystemGeneration`` (``name``, ``model_id``, a 40-hex
+  ``model_revision``, ``template`` + ``column_mapping`` or ``prompt``, an optional
+  ``system_prompt``, ``hyperparams``), the batch-inference runner's own fields. A
+  gold-label system (``GeneratedPredictions``) also takes ``label_aliases`` and a
+  ``calibration_ref``, as a ``PredictionSource`` does. A gold-label evaluation
+  generates with a scoring engine (``hf_classify`` or ``hf_label_logits``); a graded
+  one with ``vllm_chat``. The run owns ``row_limit`` (every case is generated), the
+  case id (a scoring engine's ``hyperparams.id_column`` and a chat run's
+  ``id_column`` are the gold id column) and, for the chat engine, ``n`` (one output
+  per case: a declared ``n`` adds a sample index the grader refuses); a spec that sets
+  them is refused.
+- a pinned file: ``predictions`` (a ``PredictionSource``) or ``outputs`` (a
+  ``GradedOutput``), read as those runners read it. A control plane resolves "the
+  outputs of a batch run" to that run's results file at its pushed commit.
+
+At least one system is generated (a run that only reads pinned files is the
+evaluation runner's or the grader's). ``GenerateEvalSpec.model_validate`` checks
+everything a launch can know: each generation as a ``RunSpec`` (including the
+template's placeholder coverage), and the completed scoring settings with
+``EvalSettings`` / ``GradeSettings`` themselves, the generated files standing at a
+placeholder commit for that check only. ``generation_spec(system)`` and
+``scoring_spec(commit)`` return the runners' own specs. A criterion with a
+``gold_column`` is refused, because the grader reads human scores from each output
+file and a generated file has none. A generated gold-label system is held to the
+labels it can produce (``label_alias`` values, or ``label_tokens``): after
+``label_aliases`` each must be a declared label, and with ``calibration`` the prefix
+must be ``logit_`` and every declared label needs its own logit column. A trained
+verifier scored without an alias names its labels only when loaded, so it is checked
+by the scorer instead.
+
+The run has two passes:
+
+1. **Generate.** The generated systems run one at a time, in the order listed,
+   through the batch-inference runner, over every row of the pinned split at the
+   model's pinned commit, with results kept on the machine. After each one, whether
+   it succeeded or failed, its receipt and failed-row record are removed from the
+   working directory and its model server's ``serve.stdout.log`` /
+   ``serve.stderr.log`` are moved to ``logs/<system>/`` under the run's staging
+   directory: every server appends to those two files and a run reads the dtype it
+   served from the first line there, so each server, the judge's included, must
+   start with logs of its own (a log that cannot be moved, on a full disk say, is
+   left behind rather than failing the run or hiding its error). After a model server
+   (a chat system) exits and before another model loads (the next system's or the
+   judge's), the run waits up to 180 s for the memory of its own GPUs (those
+   ``CUDA_VISIBLE_DEVICES`` names, passed to ``nvidia-smi --id``, or every GPU when
+   it is unset) to fall back within 1 GiB of what it was just before that server
+   loaded. If it does not, the run emits a ``Warning:`` phase and goes on: the next
+   server checks its own memory as it starts and is the authority, and stopping would
+   discard everything generated. A scoring engine runs in this process and is
+   released there, so it is not waited on; a reading with any ``[N/A]`` value, or on
+   a machine that reports none, is unknown and is not waited on. Each system's
+   ``results.parquet`` and ``manifest.json`` are copied as they finish, and then all
+   of them are pushed in ONE commit to ``outputs/<system>/results.parquet`` and
+   ``outputs/<system>/manifest.json``. A row whose generation failed stays in the
+   file with its ``error``. A push that reports no commit fails the run, since the
+   files could not be pinned.
+2. **Score.** The scoring settings are completed with each generated file at that
+   commit (a gold-label system reads ``item_id`` / ``pred`` / ``overflow`` and the
+   ``logit_<label>`` columns; a graded one reads ``output`` / ``error``, joined by
+   ``custom_id`` = the gold id as text, or by position without a gold id column,
+   admitted through the generated manifest as for any batch run), and the evaluation
+   runner or the grader runs on them. It pushes its report in a second commit, which
+   the ``end`` event names (``<repo>@<commit>``). The report records the commit it
+   read each generated file at (its per-system pins); a reader, a later attempt
+   included, reads the outputs there and never at the report's own commit, which a
+   push to the same repo in between could have changed.
+
+The reports are ``strata.eval.report/v1`` and ``strata.eval.grades/v1`` unchanged, and
+so are their rules: a generation that failed for a case is the grader's
+``output_missing``, counted in coverage and never a pass, and a read below full
+coverage is ``unresolved`` and decides no gate. Stable case ids (the gold id
+column, else the position in the pinned split) are what lets a later attempt
+regenerate only the unscored cases.
+
+What a control plane owes the run:
+
+- **The output repo is protected data.** It holds generated outputs over the gold
+  split, which may be a sealed one, so the control plane registers it as a protected
+  repo before launch, and every read of it in a browser goes through the same
+  admission as the split itself.
+- **The launch body is bounded.** A system that renders compiled prompt builds
+  carries each build inline in this spec, so several builds can approach a launch
+  size limit (strata-server bounds a launch body at 65,536 bytes); the control plane
+  measures the composed spec, not only the request that named the builds.
+
+The run refuses to start without a write token, since the scorer reads the
+generated files back at a Hub commit. A graded run that generates and names a gold
+``id_column`` checks that the column holds text before any GPU time is spent: a
+generated row is named by its id as text and the grader joins ids type-exactly, so
+integer ids would leave every generated output unjoined. The receipt is the
+scorer's; each generation's own receipt and failed-row record are removed when it
+finishes.
+
+``models_in_order(spec)`` lists every model the run loads, in load order, as
+``ModelLoad`` records (``role`` ``generate`` or ``judge``, ``system``, ``model_id``,
+``commit``, ``engine``, the requested ``dtype`` and ``tensor_parallel_size``): each
+generated system's, then the judge's. Only one is loaded at a time, and after a
+model server the run waits for its memory to come back before the next, so a memory
+estimate is the largest of them, not their sum.
+
+**Progress** is one stream. Every event carries ``pipeline_pass`` in its metrics
+(``1`` = generate, ``2`` = score; ``PIPELINE_PASSES`` names them), except the final
+``end``, which is the scorer's, unchanged (its message and headline metrics are what
+a control plane records). There is one ``start``, emitted when the first generated
+system has counted its rows: ``total_steps`` is that count times the number of
+generated systems. Generation ``step`` events count outputs across every generated
+system (``step`` of ``total_steps``, repeated as ``generated`` of ``to_generate``),
+name the system (``system``, 1-based, of ``systems``), keep the batch runner's own
+per-system counts and throughput, and each system's final tally (``succeeded``,
+``failed``, ``overflow``) closes its stretch. Scoring ``step`` events are the
+scorer's own (populations scored, or judge answers); the scorer's ``start`` is not
+repeated. Stages never move backwards: writing a generated system's results is part
+of ``run``, and only the report upload reaches ``push``. The machine needs what both
+passes need: ``strata-forge[serving,scoring,storage,hf]`` and a GPU.
+
 ### Fine-tuning pins, checks and manifest
 
 ``FinetuneSpec.model_revision`` pins the base model to a full 40-character
