@@ -391,16 +391,17 @@ against: a semantic change regenerates it (`STRATA_WRITE_GOLDEN=1`) in the same 
 anything, whether a statement is ONE read-only DuckDB query that reads only the relations named in
 `sources` (plain lowercase names; default `{"dataset"}`) and the CTEs it defines. It returns the
 reason it is not, or `None`. It is a port of the Strata web app's browser validator, rule for rule,
-so a statement one accepts the other accepts:
+plus two rules the app does not have yet: `error()` and `PIVOT` / `UNPIVOT` are refused, because a
+saved result's error messages and column names leave the user's machine. The rules:
 
 - tokens follow DuckDB's lexer (plain, `E''` and dollar-quoted strings, quoted identifiers, `--`
   and nesting `/* */` comments); anything unterminated, any control character other than tab,
   newline, carriage return and form feed, and any non-ASCII character outside quotes is refused;
 - one statement opening with `SELECT`, `WITH` or `SUMMARIZE`, at most one trailing `;`;
 - no call to a file, URL, settings or catalog function (`read_parquet`, `read_csv`, `glob`,
-  `query`, `getenv`, `current_setting`, `duckdb_*`, `pragma_*`, ...), and no write, DDL or
-  session verb anywhere (`INSERT`, `COPY`, `ATTACH`, `INSTALL`, `LOAD`, `PRAGMA`, `SET`, ...): a
-  column with such a name is double-quoted;
+  `query`, `getenv`, `current_setting`, `error`, `duckdb_*`, `pragma_*`, ...), and no write, DDL
+  or session verb anywhere (`INSERT`, `COPY`, `ATTACH`, `INSTALL`, `LOAD`, `PRAGMA`, `SET`, ...),
+  nor `PIVOT` / `UNPIVOT`: a column with such a name is double-quoted;
 - every table source is a subquery, an allowed name or a CTE in scope, never a string literal
   (DuckDB reads `FROM 'x.parquet'` as that file), a table function, a qualified name or a catalog
   object.

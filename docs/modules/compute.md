@@ -934,65 +934,111 @@ repo, and needs the account's write token.
 
 ``python -m strata_forge.pipelines.dataset_save_runner`` runs one read-only SQL
 statement over pinned Parquet with DuckDB on the user's machine and pushes the
-result as a dataset, so a result too large for a browser never passes through
-the control plane. It needs the ``[query]`` extra (``duckdb``) and
-``[storage]``. ``DatasetSaveSpec`` carries:
+result as one split of a dataset. A result too large for a browser therefore
+never passes through the control plane. It needs the ``[query]`` extra
+(``duckdb``) and ``[storage]``. ``DatasetSaveSpec`` carries:
 
-- ``sources``: one to ``MAX_SOURCES`` (8), each a Hub dataset repo
-  (``hf_repo_id``) at a full 40-character ``revision``, its ``split`` (and
-  ``config``, ``dataset_version`` for provenance) and ``files``, the split's
-  Parquet paths at that commit (relative ``.parquet`` paths, at most 4,096).
-  Each source is one view the statement reads by its ``name``, a plain
-  lowercase name that is not a DuckDB catalog name; names are unique.
-- ``sql``: at most 32 KiB, validated when the spec is parsed by
+- ``sources``: one to ``MAX_SOURCES`` (8). Each is a Hub dataset repo
+  (``hf_repo_id``) at a full 40-character ``revision``, with its ``split``,
+  optional ``config`` / ``dataset_version``, and ``files``: the split's Parquet
+  paths at that commit (relative ``.parquet`` paths, at most 4,096). The
+  statement reads each source as one view named ``name``: a plain lowercase
+  name that is not a DuckDB catalog name, unique within the spec. A control
+  plane derives ``files`` from the dataset version it records, never from user
+  input. The runner still checks every file against the split at the commit
+  (below).
+- ``sql``: at most 32 KiB. It is validated when the spec is parsed by
   [``validate_read_only_sql``](datasets.md#read-only-sql) over the source
   names, so a statement that is not one read-only query over the views is
   refused before anything is fetched.
-- ``output_repo_id``: a private dataset repo (created private when missing,
-  refused when public, checked again at push), never one of the sources;
-  ``output_split`` (default ``train``).
-- ``row_cap`` (default 100,000,000; a larger result is refused, never cut),
-  ``memory_limit_mb`` and ``threads`` (DuckDB's, unset for its defaults) and
-  ``timeout_s`` (default 6 h; the query is interrupted past it, and on a
-  cancellation).
+- ``output_repo_id``: a private dataset repo (refused when public) and
+  ``output_split`` (default ``train``). The output repo may be one of the
+  sources, for a new version of a dataset. Then ``output_split`` must differ
+  from every source split, and the sources from that repo must share one
+  commit.
+- ``row_cap``: default 100,000,000. At most one row past it is written, and a
+  larger result is refused, never cut.
+- ``max_output_bytes``: default 50 GiB, at most 1 TiB, at least 1 MiB. It
+  bounds the written result, which is checked every second while it is
+  written, the query being interrupted past it. It also bounds DuckDB's spill
+  directory (``max_temp_directory_size``).
+- ``memory_limit_mb`` and ``threads``: DuckDB's, unset for its defaults.
+- ``timeout_s``: default 6 h. The query is interrupted past it and on a
+  cancellation. The interrupted worker's exception is collected, so nothing
+  reports it.
 
-Held-out data stays held out, as in a [recipe](datasets.md#dataset-recipes):
-when any source's split is not classified ``train`` (``split_class``), the
-output split must be classified held out. Every declared source counts as
-read. A protected or sealed repo is the control plane's to refuse at admission;
-the runner reads exactly the pins it is given.
+Held-out data stays held out, as in a [recipe](datasets.md#dataset-recipes).
+When any source's split is not classified ``train`` (``split_class``), the
+output split must be classified held out; every declared source counts as
+read. The split label is not taken on trust. At the pinned commit, every
+listed file must exist and must be a ``data_files`` file of that split, and of
+no other split, in the dataset card's chosen config (``config``, else the one
+marked default, else ``default``, else the only one). When the card has no
+``configs``, every file must be named as a Hub shard of that split,
+``<split>-NNNNN-of-NNNNN.parquet``. A protected or sealed repo, or a sealed
+split name, is the control plane's to refuse at admission; the runner reads
+exactly the pins it is given.
 
-The run checks the output repo, downloads exactly the listed files at their
-commits with the run's Hub credential into the job's working directory, and
-opens DuckDB in memory with extension autoinstall and autoload off. It creates
-one view per source over exactly its files, then sets ``allowed_paths`` to
-those files and ``allowed_directories`` to the output directory, switches
-``enable_external_access`` off and sets ``lock_configuration``: from then on
-the engine itself refuses any other file or URL, ``ATTACH``, ``INSTALL`` /
-``LOAD`` and every setting change, whatever the statement says. The engine
-parses the statement again and it must be exactly one ``SELECT`` (the engine
-reads ``SUMMARIZE`` as one). The result is written with ``COPY`` as zstd
-Parquet shards of about ``SHARD_BYTES`` (512 MiB), renamed to
-``data/<split>-NNNNN-of-NNNNN.parquet``. A result with no rows is refused, and
-nothing is pushed.
+The run proceeds in this order:
 
-**Outputs**, in ONE commit that replaces the repo's managed paths
-(``data/``, ``query.sql``, ``manifest.json``, ``README.md``; anything else is
-untouched): the shards, ``query.sql`` (the statement), ``manifest.json``
-(``kind`` ``dataset_save``: the statement's SHA-256, every source pin and
-file list, ``holdout_sources``, the row cap and the output's rows, bytes, files
-and columns with their DuckDB types) and ``README.md`` (the card's split
-layout). ``receipt.json`` (``kind`` ``dataset_save``) records the output repo
-and the exact commit (``commit_oid``), ``rows`` for the split, and a
-``dataset_save`` block: split, ``held_out``, ``bytes``, ``files``, ``columns``
-(at most 1,024, with ``columns_total``), ``sql_sha256``, ``holdout_sources``
-and the source pins. No row value is in any of them. Stages: checking the
-repo and downloading the sources report ``load_model``, the query ``run``,
-writing and pushing ``push``; the ``end`` event carries ``rows``, ``bytes``,
-``files`` and ``columns`` and its message is ``<repo>@<commit>``. An engine
-error is reported by its first line with every quoted part masked and any
-``Input:`` echo dropped (``engine_message``), because an engine message can
-quote a row value.
+1. It reads the output repo's visibility without creating it, and refuses a
+   public one.
+2. It checks the sources, then downloads exactly their files at their commits
+   with the run's Hub credential into the job's working directory.
+3. It opens DuckDB in memory with extension autoinstall and autoload off,
+   creates one view per source over exactly its files, and then locks the
+   engine down:
+   - ``allowed_paths``: those files;
+   - ``allowed_directories``: the output directory;
+   - ``enable_external_access``: off;
+   - ``lock_configuration``: set.
+
+   From then on the engine itself refuses any other file or URL, ``ATTACH``,
+   ``INSTALL`` / ``LOAD`` and every setting change.
+4. The engine parses the statement again, and it must be exactly one
+   ``SELECT``. The result is written with ``COPY`` as zstd Parquet shards of
+   about ``SHARD_BYTES`` (512 MiB), renamed to
+   ``data/<split>-NNNNN-of-NNNNN.parquet``. A result with no rows is refused.
+5. Only then is the output repo created private when missing.
+6. ONE commit (``HFHubClient.replace_files`` with ``parent_commit``) builds on
+   the source's pinned commit when the output repo is a source, else on the
+   head read just before. The Hub refuses it when the head has moved. The
+   commit writes:
+   - the shards, replacing exactly this split's previous Hub-named shards
+     (``data/<split>-\d{5}-of-\d{5}.parquet``);
+   - ``saves/<split>/query.sql``, the statement as UTF-8;
+   - ``saves/<split>/manifest.json``, kind ``dataset_save``: the SHA-256 of
+     the ``query.sql`` bytes committed, every source pin and file list,
+     ``holdout_sources``, the caps, and the output's rows, bytes, files and
+     columns with their DuckDB types;
+   - ``README.md``, with this split's ``data_files`` merged into the existing
+     card (``_dataset_card.merge_card``).
+
+   The merge keeps every other key, split, config and the card's body, and
+   lists the new split by its exact file paths. A card with no ``configs`` gets
+   one, listing the repo's other Hub-named shard splits. The merge is refused
+   when another split or config would read a file the save writes, or when the
+   repo holds data-like files a card with no ``configs`` does not describe.
+   Every other file carries over unchanged.
+
+``receipt.json`` (``kind`` ``dataset_save``) records the output repo and the
+exact commit (``commit_oid``) and ``rows`` for the split. Its ``dataset_save``
+block holds:
+
+- ``split``, ``held_out`` and ``parent_commit``;
+- ``bytes`` and ``files``;
+- ``columns`` (at most 1,024, with ``columns_total``);
+- ``query_sha256``, ``holdout_sources`` and the source pins.
+
+No row value is in the receipt, the manifest or any message. ``PIVOT`` and
+``UNPIVOT`` are refused because they turn values into column names. An engine
+error is reported as its DuckDB class and a fixed explanation only
+(``engine_message``), never the engine's text, which can quote a value: a cast's
+input, an ``error()`` argument, an overflowing number, or the caret echo.
+Stages: checking the repo and the sources and downloading report
+``load_model``, the query ``run``, and the push ``push``. The ``end`` event
+carries ``rows``, ``bytes``, ``files`` and ``columns``, and its message is
+``<repo>@<commit>``.
 
 ### Evaluation runner
 

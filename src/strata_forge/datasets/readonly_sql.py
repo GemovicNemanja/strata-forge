@@ -18,10 +18,12 @@ The rules, over a token stream rather than regex-stripped text:
 - **One statement**, opening with ``SELECT``, ``WITH`` or ``SUMMARIZE``; at most one ``;``, last.
 - **Denied calls**: file and URL readers (``read_parquet``, ``read_csv``, ``glob``, ...), ``query``
   and ``query_table`` (they run a SQL string this check never sees), settings and environment
-  readers, and every ``duckdb_*`` / ``pragma_*`` function. A name counts when it is called.
+  readers, ``error`` (its message is its argument), and every ``duckdb_*`` / ``pragma_*``
+  function. A name counts when it is called.
 - **Denied verbs** anywhere as bare words: writes, DDL, ``ATTACH``, ``COPY``, ``INSTALL``,
-  ``LOAD``, ``PRAGMA``, ``SET``, ``CALL``, ``EXPORT`` / ``IMPORT`` and the rest. A column that
-  shares a name with one is double-quoted.
+  ``LOAD``, ``PRAGMA``, ``SET``, ``CALL``, ``EXPORT`` / ``IMPORT`` and the rest, and ``PIVOT`` /
+  ``UNPIVOT`` (they turn row values into column names, which leave the machine as schema). A
+  column that shares a name with one is double-quoted.
 - **Table sources**: every relation in table-source position (after ``FROM`` / ``JOIN``, a comma
   in a FROM list, ``LATERAL``, or a statement-form ``SUMMARIZE`` / ``DESCRIBE`` / ``SHOW`` /
   ``TABLE`` / ``PIVOT``) is a subquery, an allowed relation name or a CTE in scope, never followed
@@ -30,8 +32,9 @@ The rules, over a token stream rather than regex-stripped text:
   catalog-looking name (``duckdb_*``, ``sqlite_*``, ``pragma_*``, ``pg_*``,
   ``information_schema``).
 
-This is a port of the Strata web app's browser-side validator, kept rule for rule so a statement
-the app's Query page accepts is accepted here and one it refuses is refused here.
+This is a port of the Strata web app's browser-side validator, kept rule for rule, plus two rules
+the app does not have yet (``error`` and ``PIVOT`` / ``UNPIVOT`` are refused here, because a
+saved result's error messages and column names leave the user's machine).
 """
 
 from __future__ import annotations
@@ -236,6 +239,8 @@ _DENY_FUNCTIONS = frozenset(
         "query_table",
         "current_setting",
         "getvariable",
+        # Raises with its argument as the message, which would carry a row value out in an error.
+        "error",
     }
 )
 _DENY_FUNCTION_PREFIXES = ("duckdb_", "pragma_")
@@ -265,6 +270,9 @@ _DENY_VERBS = frozenset(
         "merge",
     }
 )
+# PIVOT and UNPIVOT turn row values into column NAMES, and a result's column names are schema that
+# leaves the machine (receipts, manifests) where its values never do. Refused as bare words.
+_DENY_PIVOT = frozenset({"pivot", "unpivot", "pivot_wider", "pivot_longer"})
 _QUERY_WORDS = frozenset(
     {
         "select",
@@ -421,6 +429,11 @@ def _check_tokens(tokens: list[SqlToken], sources: Set[str]) -> str | None:
             return (
                 f'Disallowed function "{token.text.lower()}". Read from the allowed tables only: '
                 "no file, URL or settings functions."
+            )
+        if token.kind == "word" and token.text in _DENY_PIVOT:
+            return (
+                f'Disallowed keyword "{token.text.upper()}": it turns row values into column '
+                f'names. If it is a column name, double-quote it ("{token.text}").'
             )
         if token.kind == "word" and token.text in _DENY_VERBS:
             return (

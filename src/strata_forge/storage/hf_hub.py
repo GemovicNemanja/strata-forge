@@ -28,9 +28,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
+    import re
     from collections.abc import Mapping, Sequence
 
-__all__ = ["HFHubClient", "RemoteFile", "RepoType", "StagedFile", "git_blob_oid"]
+__all__ = ["HFHubClient", "RemoteFile", "RepoHead", "RepoType", "StagedFile", "git_blob_oid"]
 
 
 type RepoType = Literal["model", "dataset", "space"]
@@ -89,6 +90,19 @@ class RemoteFile:
     size: int
     blob_id: str | None
     lfs_sha256: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RepoHead:
+    """What :meth:`HFHubClient.repo_head` reads: visibility and the default branch's commit."""
+
+    private: bool
+    commit: str | None
+
+
+def _repo_not_found(exc: BaseException) -> bool:
+    # Matched by name so the check holds whichever module path the Hub client exports it from.
+    return any(cls.__name__ == "RepositoryNotFoundError" for cls in type(exc).__mro__)
 
 
 class HFHubClient:
@@ -218,6 +232,22 @@ class HFHubClient:
         api = self._api()
         info: Any = await asyncio.to_thread(api.repo_info, repo_id=repo_id, repo_type=repo_type)
         return bool(getattr(info, "private", False))
+
+    async def repo_head(self, repo_id: str, *, repo_type: RepoType = "model") -> RepoHead | None:
+        """The repo's visibility and head commit, or ``None`` when it does not exist (or the
+        credential cannot see it). Any other failure is raised."""
+        api = self._api()
+        try:
+            info: Any = await asyncio.to_thread(api.repo_info, repo_id=repo_id, repo_type=repo_type)
+        except Exception as exc:
+            if _repo_not_found(exc):
+                return None
+            raise
+        sha: Any = getattr(info, "sha", None)
+        return RepoHead(
+            private=bool(getattr(info, "private", False)),
+            commit=sha if isinstance(sha, str) and sha else None,
+        )
 
     async def delete_repo(
         self,
@@ -557,17 +587,25 @@ class HFHubClient:
         repo_type: RepoType = "dataset",
         commit_message: str | None = None,
         branch: str | None = None,
+        managed_pattern: re.Pattern[str] | None = None,
+        parent_commit: str | None = None,
     ) -> str:
         """Make ``files`` the repo's managed content in ONE commit, deleting what they replace.
 
-        Every existing file whose path equals or starts with one of ``managed`` and is not in
-        ``files`` is deleted in the same commit, so the commit holds exactly this content under
-        those paths (a split that no longer exists leaves no stale file behind); other files are
-        untouched. ``branch`` commits to that branch, creating it from the default branch if
-        missing. Returns the new commit's id when the Hub reports one, else the commit URL.
+        Every existing file whose path equals or starts with one of ``managed``, or fully matches
+        ``managed_pattern``, and is not in ``files`` is deleted in the same commit, so the commit
+        holds exactly this content under those paths (a split that no longer exists leaves no
+        stale file behind); other files are untouched. ``branch`` commits to that branch, creating
+        it from the default branch if missing. ``parent_commit`` lists the existing files at that
+        commit and makes the Hub refuse the commit when the head is no longer it, so nothing
+        another writer pushed in between is built on unseen. Returns the new commit's id when the
+        Hub reports one, else the commit URL.
         """
         if not files:
             msg = "replace_files needs at least one file"
+            raise ValueError(msg)
+        if parent_commit is not None and branch is not None:
+            msg = "replace_files takes a parent_commit or a branch, not both"
             raise ValueError(msg)
         hf_mod = self._import_hf()
         api = self._api()
@@ -578,13 +616,17 @@ class HFHubClient:
                 )
             )
         listing: dict[str, Any] = {"repo_id": repo_id, "repo_type": repo_type}
-        if branch is not None:
-            listing["revision"] = branch
+        if branch is not None or parent_commit is not None:
+            listing["revision"] = parent_commit or branch
         existing: Any = await asyncio.to_thread(lambda: api.list_repo_files(**listing))
         stale = [
             path
             for path in cast("list[str]", list(existing))
-            if path not in files and any(path == m or path.startswith(m) for m in managed)
+            if path not in files
+            and (
+                any(path == m or path.startswith(m) for m in managed)
+                or (managed_pattern is not None and managed_pattern.fullmatch(path) is not None)
+            )
         ]
         operations: list[Any] = [
             hf_mod.CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(local))
@@ -599,6 +641,8 @@ class HFHubClient:
         }
         if branch is not None:
             kwargs["revision"] = branch
+        if parent_commit is not None:
+            kwargs["parent_commit"] = parent_commit
         result: Any = await asyncio.to_thread(api.create_commit, **kwargs)
         oid: Any = getattr(result, "oid", None)
         return str(oid) if isinstance(oid, str) and oid else str(result)

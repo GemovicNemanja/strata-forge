@@ -48,9 +48,10 @@ The module's `__init__.py` re-exports the supported surface:
   module loads no model and opens no file. Its golden fixture (`tests/unit/datasets/recipe_golden.json`)
   is the app's browser-preview contract: change the semantics and regenerate it in the same change.
 - Read-only SQL: `validate_read_only_sql` and `is_relation_name` from
-  `strata_forge.datasets.readonly_sql`, a rule-for-rule port of the web app's browser validator.
-  Pure (no engine is imported). A rule change lands in both validators, with the same cases in
-  both test suites.
+  `strata_forge.datasets.readonly_sql`, a rule-for-rule port of the web app's browser validator
+  that also refuses `error()` and `PIVOT` / `UNPIVOT` (the app's port should follow). Pure (no
+  engine is imported). A rule change lands in both validators, with the same cases in both test
+  suites.
 - Synthetic-data primitives land alongside the rest of the synthetic
   helpers (see roadmap).
 

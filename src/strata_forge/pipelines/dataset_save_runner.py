@@ -2,57 +2,59 @@
 
 Spec: ``DatasetSaveSpec`` (inert JSON in ``STRATA_RUN_CONFIG``). It names the sources (each a Hub
 dataset repo at a full 40-character commit, one split, and the Parquet files of that split at that
-commit, each read as one named view), the statement, and a private output repo.
+commit, each read as one named view), the statement, a private output repo and the output split.
 
 A save is for a result too large to build in a browser: the rows never pass through the control
 plane. On the machine:
 
-1. The output repo is checked (created private when missing, refused when public).
-2. Every source file is downloaded at its commit with the run's Hub credential into the job's
-   working directory, and nothing else is.
-3. DuckDB opens in memory with extension autoloading and autoinstalling off, one view per source
-   over exactly its downloaded files. Then external access is switched OFF, with the downloaded
-   files and the output directory as the only allowed paths, and the configuration is LOCKED, so
-   the statement cannot read another file or URL, attach a database, install or load an
-   extension, or change a setting, whatever it says.
+1. The output repo is looked up, never created yet: a public one is refused.
+2. Every source is checked at its commit: each listed file must exist there and belong to the
+   source's declared split, by the card's ``data_files`` at that commit or, with none, by the
+   Hub's shard naming (:func:`~strata_forge.pipelines._dataset_card.check_split_files`). Then
+   exactly those files are downloaded into the job's working directory with the run's credential.
+3. DuckDB opens in memory with extension autoloading and autoinstalling off and a bounded spill
+   directory, one view per source over exactly its downloaded files. Then external access is
+   switched OFF, with the downloaded files and the output directory as the only allowed paths,
+   and the configuration is LOCKED, so the statement cannot read another file or URL, attach a
+   database, install or load an extension, or change a setting, whatever it says.
 4. The statement has already passed :func:`~strata_forge.datasets.readonly_sql.validate_read_only_sql`
-   over the source names when the spec was parsed (one ``SELECT`` / ``WITH`` / ``SUMMARIZE``, no
-   file, URL, settings or catalog function, no relation but the views and its own CTEs); the
-   engine then parses it again and it must be exactly one ``SELECT`` statement. It runs once, with
-   a time limit, and its result is written as Parquet shards of about ``SHARD_BYTES``. A result
-   with no rows, or with more than ``row_cap`` rows, is refused and nothing is pushed.
-5. One commit makes the result the repo's managed content (``MANAGED_PATHS``):
-   ``data/<split>-NNNNN-of-NNNNN.parquet``, ``query.sql`` (the statement), ``manifest.json`` (kind
-   ``dataset_save``: every source pin and file, the statement's digest, the counts) and
-   ``README.md`` (the card's split layout). Anything else in the repo is left alone.
+   over the source names when the spec was parsed; the engine parses it again and it must be
+   exactly one ``SELECT``. It runs once and is written as Parquet shards, interrupted past
+   ``timeout_s`` or as soon as what it wrote passes ``max_output_bytes``. A result with no rows,
+   more than ``row_cap`` rows or more than ``max_output_bytes`` is refused and nothing is pushed.
+5. Only then is the output repo created (private) when missing. One commit, on top of a known
+   parent (the source's pinned commit when the output repo is also a source, else the head read
+   just before), writes ``data/<split>-NNNNN-of-NNNNN.parquet``, replacing exactly that split's
+   previous Hub-named shards, ``saves/<split>/query.sql`` and ``saves/<split>/manifest.json``, and
+   the card with this split's ``data_files`` merged in. Every other split and file carries over
+   unchanged; a moved head makes the Hub refuse the commit.
 
 Held-out data stays held out, as in a dataset recipe: a save that reads any split not classified
 as training (:func:`~strata_forge.datasets.recipe.split_class`) must name its output split as held
-out. Every declared source counts as read.
+out. Every declared source counts as read. Saving into a source's own repo needs an output split
+that differs from every source split.
 
 ``receipt.json`` in the job's working directory records the output repo and the exact commit, the
 row count, the bytes written, the files, and the columns with their types; it holds no row value.
-An error from the engine is reported by its category with every quoted part masked, because an
-engine message can quote a value from a row and a run's messages leave the machine.
+An error from the engine is reported by its class and a fixed explanation only, never the
+engine's text, which can quote a row value.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import re
 import shutil
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from strata_forge.datasets.readonly_sql import is_relation_name, validate_read_only_sql
 from strata_forge.datasets.recipe import split_class
 from strata_forge.pipelines._common import (
-    MANIFEST_FILENAME,
     MANIFEST_SCHEMA,
     RunError,
     build_receipt,
@@ -70,6 +72,12 @@ from strata_forge.pipelines._common import (
     write_manifest,
     write_receipt,
 )
+from strata_forge.pipelines._dataset_card import (
+    CardError,
+    check_split_files,
+    merge_card,
+    shard_regex,
+)
 from strata_forge.storage import HFHubClient
 from strata_forge.training.progress import JsonlProgressWriter, ProgressEvent
 
@@ -77,9 +85,10 @@ if TYPE_CHECKING:
     from strata_forge.pipelines._common import PhaseSink, RunSecrets
 
 __all__ = [
-    "MANAGED_PATHS",
+    "DEFAULT_OUTPUT_BYTES",
     "MAX_COLUMNS_RECORDED",
     "MAX_FILES_PER_SOURCE",
+    "MAX_OUTPUT_BYTES",
     "MAX_SOURCES",
     "MAX_SQL_CHARS",
     "ROW_GROUP_ROWS",
@@ -93,8 +102,6 @@ __all__ = [
 
 _KIND = "dataset_save"
 _RESULTS_DIR_NAME = "strata-dataset-saves"
-#: The paths a save's commit owns in its repo; anything else there is left alone.
-MANAGED_PATHS = ("data/", "query.sql", MANIFEST_FILENAME, "README.md")
 #: At most this many sources (views) one statement reads.
 MAX_SOURCES = 8
 MAX_FILES_PER_SOURCE = 4096
@@ -103,11 +110,15 @@ MAX_SQL_CHARS = 32 * 1024
 SHARD_BYTES = 512 * 1024**2
 #: Rows per Parquet row group (DuckDB's default); a shard is cut between row groups.
 ROW_GROUP_ROWS = 122_880
+#: What a save may write, and spill, by default and at most.
+DEFAULT_OUTPUT_BYTES = 50 * 1024**3
+MAX_OUTPUT_BYTES = 1024**4
 #: The receipt lists at most this many columns (and always the total).
 MAX_COLUMNS_RECORDED = 1024
 #: How many source files download at once.
 _DOWNLOAD_CONCURRENCY = 4
-_MAX_ENGINE_MESSAGE_CHARS = 300
+#: How often the running query's output size and time are checked.
+_WATCH_INTERVAL_S = 1.0
 # The view the result is written from. A hyphen keeps it out of every source name.
 _RESULT_VIEW = "strata-save-result"
 _PACKAGES = ("duckdb", "huggingface_hub")
@@ -121,9 +132,59 @@ _PARQUET_PATH = re.compile(
     r"[A-Za-z0-9_-][A-Za-z0-9._-]*(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)*\.parquet"
 )
 _PART = re.compile(r"part-(\d+)\.parquet")
-# Where DuckDB starts echoing the statement around an error (``LINE 1: ...`` and a caret).
-_LINE_CONTEXT = re.compile(r"\n\s*LINE \d+:")
-_VALUE_ECHO = re.compile(r"\s*\b(?:Input|input)\s*:.*$", re.DOTALL)
+
+# Every engine error is reported as its class and one of these fixed explanations. The engine's
+# own text never leaves the machine: it can quote a value (a cast's input, an `error()` argument,
+# an overflowing number, the statement echoed around a caret).
+_ENGINE_ERRORS: dict[str, tuple[str, str]] = {
+    "ConversionException": (
+        "Conversion Error",
+        "a value could not be converted to the type the query asks for",
+    ),
+    "OutOfRangeException": (
+        "Out of Range Error",
+        "a value or a computed result is outside the range of its type",
+    ),
+    "InvalidInputException": (
+        "Invalid Input Error",
+        "a function was given input it cannot read",
+    ),
+    "TypeMismatchException": (
+        "Type Mismatch Error",
+        "the query combines values of incompatible types",
+    ),
+    "BinderException": (
+        "Binder Error",
+        "the query names a column, table or function that does not exist here, or calls one "
+        "with arguments it does not take",
+    ),
+    "CatalogException": (
+        "Catalog Error",
+        "the query names a table, function or type that does not exist here",
+    ),
+    "ParserException": ("Parser Error", "the query is not valid DuckDB SQL"),
+    "SyntaxException": ("Syntax Error", "the query is not valid DuckDB SQL"),
+    "NotImplementedException": (
+        "Not Implemented Error",
+        "the query uses something DuckDB does not support",
+    ),
+    "OutOfMemoryException": (
+        "Out of Memory Error",
+        "the query needs more memory than the save allows; raise memory_limit_mb or narrow "
+        "the query",
+    ),
+    "PermissionException": (
+        "Permission Error",
+        "the query tried to reach something other than its sources",
+    ),
+    "IOException": (
+        "IO Error",
+        "a source file could not be read or the output could not be written; the spill or "
+        "output space may be full",
+    ),
+    "InterruptException": ("Interrupted", "the query was stopped"),
+}
+_ENGINE_FALLBACK = ("Engine Error", "the query failed in the engine")
 
 
 class SaveSource(BaseModel):
@@ -137,6 +198,7 @@ class SaveSource(BaseModel):
     revision: str = Field(pattern=_SHA)
     config: str | None = Field(default=None, min_length=1, max_length=128)
     split: str = Field(min_length=1, max_length=128, pattern=_SPLIT)
+    # The split's Parquet files at `revision`. The runner checks each belongs to `split` there.
     files: tuple[str, ...] = Field(min_length=1, max_length=MAX_FILES_PER_SOURCE)
     # The project dataset version this pin came from, when it came from one.
     dataset_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
@@ -181,6 +243,10 @@ class DatasetSaveSpec(BaseModel):
     output_repo_id: str = Field(pattern=_REPO)
     output_split: str = Field(default="train", pattern=_NAME)
     row_cap: StrictInt = Field(default=100_000_000, ge=1, le=2_000_000_000)
+    # What the result may take on disk, and what the engine may spill while it runs.
+    max_output_bytes: StrictInt = Field(
+        default=DEFAULT_OUTPUT_BYTES, ge=1024**2, le=MAX_OUTPUT_BYTES
+    )
     memory_limit_mb: StrictInt | None = Field(default=None, ge=256, le=4 * 1024 * 1024)
     threads: StrictInt | None = Field(default=None, ge=1, le=256)
     timeout_s: float = Field(default=6 * 3600.0, ge=10, le=24 * 3600)
@@ -197,10 +263,18 @@ class DatasetSaveSpec(BaseModel):
         if problem is not None:
             msg = f"the query is not a read-only query over the sources: {problem}"
             raise ValueError(msg)
-        lowered = self.output_repo_id.lower()
-        if any(s.hf_repo_id.lower() == lowered for s in self.sources):
-            msg = "the output repo is one of the sources; a save never writes over what it reads"
-            raise ValueError(msg)
+        own = self.own_sources
+        if own:
+            if len({s.revision for s in own}) != 1:
+                msg = "the output repo is read at two commits; a save into it needs one parent"
+                raise ValueError(msg)
+            clashing = sorted({s.split for s in self.sources if s.split == self.output_split})
+            if clashing:
+                msg = (
+                    f"the output repo is also a source, so the output split must differ from "
+                    f"every source split; {clashing[0]!r} is read by this save"
+                )
+                raise ValueError(msg)
         held = self.holdout_sources
         if held and split_class(self.output_split) != "held_out":
             msg = (
@@ -216,8 +290,10 @@ class DatasetSaveSpec(BaseModel):
         return tuple(s.name for s in self.sources if s.holdout)
 
     @property
-    def sql_sha256(self) -> str:
-        return hashlib.sha256(self.sql.encode("utf-8")).hexdigest()
+    def own_sources(self) -> tuple[SaveSource, ...]:
+        """The sources read from the output repo itself (a new version of a dataset)."""
+        lowered = self.output_repo_id.lower()
+        return tuple(s for s in self.sources if s.hf_repo_id.lower() == lowered)
 
 
 def load_spec(*, writer: JsonlProgressWriter | None = None) -> DatasetSaveSpec:
@@ -229,33 +305,69 @@ def load_spec(*, writer: JsonlProgressWriter | None = None) -> DatasetSaveSpec:
 
 
 def engine_message(exc: BaseException) -> str:
-    """An engine error as it may leave the machine, with no value from a row in it.
+    """An engine error as it may leave the machine: its class and a fixed explanation only."""
+    for cls in type(exc).__mro__:
+        if cls.__name__ in _ENGINE_ERRORS:
+            label, hint = _ENGINE_ERRORS[cls.__name__]
+            return f"{label}: {hint}"
+    label, hint = _ENGINE_FALLBACK
+    return f"{label}: {hint}"
 
-    An engine message can quote a row value (``Could not convert string '...'``, a malformed JSON
-    input), and a value can itself hold quotes or line breaks, so quotes are not paired: the text
-    before the engine's ``LINE`` context is kept, anything after an ``Input:`` echo is dropped,
-    and everything from the first quote character to the last is masked as one span. Whitespace
-    is collapsed and the result capped.
+
+# ------------------------------ sources ------------------------------
+
+
+async def _check_sources(
+    spec: DatasetSaveSpec, hub: HFHubClient, cards: Path
+) -> dict[tuple[str, str], set[str]]:
+    """Every source's files exist at its commit and belong to its declared split there.
+
+    Returns each pinned repo's file listing, which a save into a source's own repo reuses.
     """
-    text = _LINE_CONTEXT.split(str(exc), maxsplit=1)[0]
-    text = _VALUE_ECHO.sub("", text)
-    quotes = [i for i, ch in enumerate(text) if ch in "'\""]
-    if quotes:
-        first, last = quotes[0], quotes[-1]
-        mark = text[first]
-        text = text[:first] + mark + "..." + mark + (text[last + 1 :] if last > first else "")
-    text = " ".join(text.split())
-    return (text or type(exc).__name__)[:_MAX_ENGINE_MESSAGE_CHARS]
-
-
-# ------------------------------ reading sources ------------------------------
+    listings: dict[tuple[str, str], set[str]] = {}
+    texts: dict[tuple[str, str], str | None] = {}
+    for source in spec.sources:
+        key = (source.hf_repo_id, source.revision)
+        if key not in listings:
+            try:
+                listed = await hub.list_repo_files(
+                    source.hf_repo_id, repo_type="dataset", revision=source.revision
+                )
+            except Exception as exc:
+                msg = (
+                    f"could not list source {source.name!r} "
+                    f"({source.hf_repo_id}@{source.revision[:7]}): {exc}"
+                )
+                raise RunError(msg) from exc
+            listings[key] = set(listed)
+            texts[key] = None
+            if "README.md" in listings[key]:
+                path = await hub.download_file(
+                    source.hf_repo_id,
+                    "README.md",
+                    local_dir=cards / f"{len(texts)}",
+                    repo_type="dataset",
+                    revision=source.revision,
+                )
+                texts[key] = path.read_text(encoding="utf-8")
+        missing = [f for f in source.files if f not in listings[key]]
+        if missing:
+            msg = (
+                f"source {source.name!r}: {len(missing)} file(s) are not in "
+                f"{source.hf_repo_id} at {source.revision[:7]}"
+            )
+            raise RunError(msg)
+        problem = check_split_files(texts[key], source.config, source.split, list(source.files))
+        if problem is not None:
+            msg = f"source {source.name!r} is not split {source.split!r} at its commit: {problem}"
+            raise RunError(msg)
+    return listings
 
 
 async def _download_sources(
-    spec: DatasetSaveSpec, token: str | Literal[False], root: Path
+    spec: DatasetSaveSpec, hub: HFHubClient, root: Path
 ) -> dict[str, list[Path]]:
     """Every source file at its commit, under ``root/<source>/``; nothing else is fetched."""
-    hub = HFHubClient(token=token)  # explicit: never the machine's own login
     gate = asyncio.Semaphore(_DOWNLOAD_CONCURRENCY)
 
     async def _one(source: SaveSource, path: str) -> Path:
@@ -310,6 +422,7 @@ def _connect(spec: DatasetSaveSpec, scratch: Path) -> Any:
         "autoload_known_extensions": False,
         "allow_community_extensions": False,
         "temp_directory": str(scratch),
+        "max_temp_directory_size": f"{spec.max_output_bytes} bytes",
     }
     if spec.threads is not None:
         config["threads"] = spec.threads
@@ -361,6 +474,18 @@ def _shards(outdir: Path, split: str) -> list[Path]:
     return named
 
 
+def _dir_bytes(path: Path) -> int:
+    if not path.is_dir():
+        return 0
+    total = 0
+    for child in path.iterdir():
+        try:
+            total += child.stat().st_size
+        except OSError:  # a file renamed or removed while it is counted
+            continue
+    return total
+
+
 def _run_query(con: Any, spec: DatasetSaveSpec, data_dir: Path) -> dict[str, Any]:
     """Run the statement once, write it as shards, and count what was written."""
     _single_select(con, spec.sql)
@@ -372,7 +497,7 @@ def _run_query(con: Any, spec: DatasetSaveSpec, data_dir: Path) -> dict[str, Any
         {"name": str(name), "type": str(kind)}
         for name, kind in zip(result.columns, result.types, strict=True)
     ]
-    # One row past the cap is enough to know the cap was passed.
+    # One row past the cap is enough to know the cap was passed, and is all that is written.
     result.limit(spec.row_cap + 1).create_view(_RESULT_VIEW)
     con.execute(
         f"COPY (FROM {_identifier(_RESULT_VIEW)}) TO {_literal(str(data_dir))} "
@@ -388,26 +513,47 @@ def _run_query(con: Any, spec: DatasetSaveSpec, data_dir: Path) -> dict[str, Any
     return {"columns": columns, "files": files, "rows": rows}
 
 
+async def _settle(work: asyncio.Future[Any]) -> None:
+    """Wait for an interrupted worker to stop, and take its exception so nothing reports it."""
+    await asyncio.wait({work})
+    if not work.cancelled():
+        work.exception()
+
+
 async def _execute_query(
     con: Any, spec: DatasetSaveSpec, data_dir: Path, phase: PhaseSink
 ) -> dict[str, Any]:
-    """:func:`_run_query` off the event loop, interrupted at ``timeout_s`` or on cancellation."""
+    """:func:`_run_query` off the event loop, interrupted past ``timeout_s``, as soon as its
+    output passes ``max_output_bytes``, or on cancellation."""
     duckdb: Any = __import__("duckdb")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + spec.timeout_s
     work = asyncio.ensure_future(asyncio.to_thread(_run_query, con, spec, data_dir))
+    stopped: str | None = None
     try:
         async with ticking_phase(phase, "Running the query", stage="run"):
-            return await asyncio.wait_for(asyncio.shield(work), spec.timeout_s)
-    except TimeoutError:
-        con.interrupt()
-        with contextlib.suppress(Exception):
-            await work
-        msg = f"the query ran past its time limit ({spec.timeout_s:g} s) and was stopped"
-        raise RunError(msg) from None
+            while not work.done():
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    stopped = (
+                        f"the query ran past its time limit ({spec.timeout_s:g} s) and was stopped"
+                    )
+                elif _dir_bytes(data_dir) > spec.max_output_bytes:
+                    stopped = (
+                        f"the result passed the save's output cap ({spec.max_output_bytes} bytes) "
+                        "while it was written, and the query was stopped"
+                    )
+                if stopped is not None:
+                    con.interrupt()
+                    await _settle(work)
+                    raise RunError(stopped)
+                await asyncio.wait({work}, timeout=min(_WATCH_INTERVAL_S, remaining))
     except asyncio.CancelledError:
         con.interrupt()
-        with contextlib.suppress(Exception):
-            await work
+        await _settle(work)
         raise
+    try:
+        return work.result()
     except RunError:
         raise
     except duckdb.Error as exc:
@@ -418,20 +564,14 @@ async def _execute_query(
 # ------------------------------ outputs ------------------------------
 
 
-def _card(spec: DatasetSaveSpec) -> str:
+def _new_card_body(spec: DatasetSaveSpec) -> str:
     lines = [
-        "---",
-        "configs:",
-        "- config_name: default",
-        "  data_files:",
-        f"  - split: {spec.output_split}",
-        f"    path: data/{spec.output_split}-*.parquet",
-        "---",
         "",
         "# Dataset save",
         "",
-        "Saved by a Strata dataset save: `query.sql` is the read-only query that made it, and "
-        "`manifest.json` records every source it read, each at a pinned commit.",
+        f"Saved by a Strata dataset save: `saves/{spec.output_split}/query.sql` is the read-only "
+        f"query that made split `{spec.output_split}`, and `saves/{spec.output_split}/manifest.json` "
+        "records every source it read, each at a pinned commit.",
         "",
     ]
     if spec.holdout_sources:
@@ -443,13 +583,17 @@ def _card(spec: DatasetSaveSpec) -> str:
 
 
 def _manifest(
-    spec: DatasetSaveSpec, result: dict[str, Any], written: int, files: list[str]
+    spec: DatasetSaveSpec,
+    result: dict[str, Any],
+    written: int,
+    files: list[str],
+    query_sha256: str,
 ) -> dict[str, Any]:
     return {
         "schema": MANIFEST_SCHEMA,
         "kind": _KIND,
         "engine": manifest_engine(spec.engine_version, _PACKAGES),
-        "sql_sha256": spec.sql_sha256,
+        "query_sha256": query_sha256,
         "sources": [
             {
                 "name": s.name,
@@ -464,6 +608,7 @@ def _manifest(
         ],
         "holdout_sources": list(spec.holdout_sources),
         "row_cap": spec.row_cap,
+        "max_output_bytes": spec.max_output_bytes,
         "output": {
             "split": spec.output_split,
             "held_out": split_class(spec.output_split) == "held_out",
@@ -472,7 +617,7 @@ def _manifest(
             "files": files,
             "columns": result["columns"],
         },
-        "files": {"data": files, "query": "query.sql"},
+        "files": {"data": files, "query": f"saves/{spec.output_split}/query.sql"},
     }
 
 
@@ -481,6 +626,33 @@ def _fresh(path: Path) -> Path:
         shutil.rmtree(path)
     path.mkdir(parents=True)
     return path
+
+
+async def _parent(
+    spec: DatasetSaveSpec, hub: HFHubClient, out_repo: str
+) -> tuple[str, list[str], str | None]:
+    """The commit the save builds on, the repo's paths there, and its card text (if any)."""
+    own = spec.own_sources
+    if own:
+        parent: str | None = own[0].revision
+    else:
+        head = await hub.repo_head(out_repo, repo_type="dataset")
+        parent = head.commit if head is not None else None
+    if parent is None:
+        msg = f"the output repo {out_repo} has no commit to build the save on"
+        raise RunError(msg)
+    listed = list(await hub.list_repo_files(out_repo, repo_type="dataset", revision=parent))
+    card: str | None = None
+    if "README.md" in listed:
+        path = await hub.download_file(
+            out_repo,
+            "README.md",
+            local_dir=Path.cwd() / "output-card",
+            repo_type="dataset",
+            revision=parent,
+        )
+        card = path.read_text(encoding="utf-8")
+    return parent, listed, card
 
 
 # ------------------------------ execution ------------------------------
@@ -496,18 +668,35 @@ async def _execute(
     phase = phase_sink(writer, hf_token)
     out_repo = validate_repo_id(spec.output_repo_id, "output repo")
     hub = HFHubClient(token=hf_token)  # EXPLICIT write token, never the ambient HF_TOKEN
+    reader = HFHubClient(token=secrets.hub_credential())
     async with ticking_phase(phase, "Checking the output repo", stage="load_model"):
-        await ensure_private_output(hub, out_repo)
+        # Looked up, not created: the repo is created only once there is a result to push.
+        try:
+            head = await hub.repo_head(out_repo, repo_type="dataset")
+        except Exception as exc:
+            msg = f"could not read the output repo {out_repo}: {exc}"
+            raise RunError(msg) from exc
+        if head is not None and not head.private:
+            msg = (
+                f"the output repo {out_repo} is public; results are pushed only to a private "
+                "repo. Make it private or choose another output repo"
+            )
+            raise RunError(msg)
+        if head is None and spec.own_sources:
+            msg = f"the output repo {out_repo} is a source but could not be read"
+            raise RunError(msg)
 
     workdir = Path.cwd()
     outdir = results_dir(spec.run_id, name=_RESULTS_DIR_NAME)
     if outdir == workdir:  # no usable run id: never clear the job's own working directory
         outdir = workdir / "dataset-save-output"
     data_dir = outdir / "data"
-    scratch = _fresh(workdir / "dataset-save-scratch")
+    async with ticking_phase(phase, "Checking the pinned sources", stage="load_model"):
+        await _check_sources(spec, reader, workdir / "source-cards")
     async with ticking_phase(phase, "Downloading the pinned sources", stage="load_model"):
-        sources = await _download_sources(spec, secrets.hub_credential(), workdir / "sources")
+        sources = await _download_sources(spec, reader, workdir / "sources")
     _fresh(outdir)
+    scratch = _fresh(workdir / "dataset-save-scratch")
 
     emit(writer, ProgressEvent(kind="start", stage="run"))
     con = _connect(spec, scratch)
@@ -518,63 +707,85 @@ async def _execute(
             msg = f"could not open the sources as views: {engine_message(exc)}"
             raise RunError(msg) from None
         result = await _execute_query(con, spec, data_dir, phase)
+    except BaseException:
+        shutil.rmtree(data_dir, ignore_errors=True)
+        raise
     finally:
         con.close()
         shutil.rmtree(scratch, ignore_errors=True)
     files: list[Path] = result["files"]
+    written = sum(p.stat().st_size for p in files)
+    refusal: str | None = None
     if result["rows"] == 0:
+        refusal = "the query returned no rows, so nothing was saved"
+    elif result["rows"] > spec.row_cap:
+        refusal = (
+            f"the query returned more than the save's row cap ({spec.row_cap} rows); "
+            "nothing was saved"
+        )
+    elif written > spec.max_output_bytes:
+        refusal = (
+            f"the result is larger than the save's output cap ({spec.max_output_bytes} bytes); "
+            "nothing was saved"
+        )
+    if refusal is not None:
         shutil.rmtree(data_dir, ignore_errors=True)
-        msg = "the query returned no rows, so nothing was saved"
-        raise RunError(msg)
-    if result["rows"] > spec.row_cap:
-        shutil.rmtree(data_dir, ignore_errors=True)
-        msg = f"the query returned more than the save's row cap ({spec.row_cap} rows); nothing was saved"
-        raise RunError(msg)
+        raise RunError(refusal)
 
-    async with ticking_phase(phase, "Writing the dataset", stage="push"):
-        written = sum(p.stat().st_size for p in files)
-        relative = [f"data/{p.name}" for p in files]
-        upload: dict[str, Path] = dict(zip(relative, files, strict=True))
-        query = outdir / "query.sql"
-        query.write_text(spec.sql if spec.sql.endswith("\n") else spec.sql + "\n")
-        upload["query.sql"] = query
-        manifest = _manifest(spec, result, written, relative)
-        upload[MANIFEST_FILENAME] = await asyncio.to_thread(write_manifest, manifest, outdir)
-        card = outdir / "README.md"
-        card.write_text(_card(spec))
-        upload["README.md"] = card
+    split = spec.output_split
+    relative = [f"data/{p.name}" for p in files]
+    saves = outdir / "saves" / split
+    saves.mkdir(parents=True, exist_ok=True)
+    query = saves / "query.sql"
+    query.write_text(spec.sql if spec.sql.endswith("\n") else spec.sql + "\n", encoding="utf-8")
+    query_sha256 = hashlib.sha256(query.read_bytes()).hexdigest()
+    manifest = _manifest(spec, result, written, relative, query_sha256)
+    manifest_path = await asyncio.to_thread(write_manifest, manifest, saves)
+    upload: dict[str, Path] = dict(zip(relative, files, strict=True))
+    upload[f"saves/{split}/query.sql"] = query
+    upload[f"saves/{split}/manifest.json"] = manifest_path
     try:
         async with ticking_phase(phase, "Pushing the dataset to the Hub", stage="push"):
-            await ensure_private_output(hub, out_repo)  # visibility can change during a run
+            # Created now, private, when missing; refused if it was made public meanwhile.
+            await ensure_private_output(hub, out_repo)
+            parent, existing, card = await _parent(spec, hub, out_repo)
+            try:
+                merged = merge_card(
+                    card, existing, split, relative, list(upload), _new_card_body(spec)
+                )
+            except CardError as exc:
+                raise RunError(f"the save cannot update the repo's card: {exc}") from None
+            card_path = outdir / "README.md"
+            card_path.write_text(merged, encoding="utf-8")
+            upload["README.md"] = card_path
             pushed = await hub.replace_files(
                 {k: str(v) for k, v in upload.items()},
                 out_repo,
-                managed=MANAGED_PATHS,
+                managed=(),
+                managed_pattern=shard_regex(split),
                 repo_type="dataset",
-                commit_message=f"save a read-only query result ({result['rows']} rows)",
-                branch=None,
+                commit_message=f"save split {split} from a read-only query ({result['rows']} rows)",
+                parent_commit=parent,
             )
+    except RunError:
+        raise
     except Exception as exc:
         msg = f"the dataset is on the machine at {outdir}, but the push failed: {exc}"
         raise RunError(msg) from exc
     # The exact commit the push made, or None when the Hub reported none: the control plane
     # records a dataset version only from an exact commit.
     commit = commit_oid(pushed)
-    receipt = build_receipt(
-        _KIND,
-        upload[MANIFEST_FILENAME],
-        (out_repo, commit),
-        rows={spec.output_split: result["rows"]},
-    )
+    receipt = build_receipt(_KIND, manifest_path, (out_repo, commit), rows={split: result["rows"]})
     columns: list[dict[str, str]] = result["columns"]
     receipt["dataset_save"] = {
-        "split": spec.output_split,
-        "held_out": split_class(spec.output_split) == "held_out",
+        "split": split,
+        "held_out": split_class(split) == "held_out",
+        "parent_commit": parent,
         "bytes": written,
         "files": relative,
         "columns": columns[:MAX_COLUMNS_RECORDED],
         "columns_total": len(columns),
-        "sql_sha256": spec.sql_sha256,
+        "query_sha256": query_sha256,
         "holdout_sources": list(spec.holdout_sources),
         "sources": [
             {

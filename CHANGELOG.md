@@ -74,15 +74,24 @@ to `dev`; cutting a release renames that heading to the version and its date (se
   and their reports are unchanged.
 - `strata_forge.pipelines.dataset_save_runner`: a dataset save runs one read-only SQL statement
   over pinned Parquet (each source a Hub dataset repo at a full commit, one split and its files,
-  read as one named view) with DuckDB on the user's machine, and pushes the result to a private
-  dataset repo in ONE commit (`data/<split>-NNNNN-of-NNNNN.parquet`, `query.sql`, `manifest.json`
-  of kind `dataset_save`, `README.md`). The engine runs with external access off, only the
-  downloaded files and the output directory allowed, and its configuration locked. Held-out
-  sources need a held-out output split; an empty result or one past `row_cap` is refused. The
-  receipt records the commit, rows, bytes, files and columns; engine errors are reported with
-  every quoted value masked.
+  read as one named view) with DuckDB on the user's machine, and pushes the result as one split of
+  a private dataset repo in ONE commit on a known parent: `data/<split>-NNNNN-of-NNNNN.parquet`
+  (replacing only that split's previous shards), `saves/<split>/query.sql`,
+  `saves/<split>/manifest.json` (kind `dataset_save`) and the card with the split's `data_files`
+  merged in; every other split carries over. The output repo may be a source (a new version of a
+  dataset) when the output split differs from every source split. Every source file must belong
+  to its declared split at its commit (the card's `data_files`, else Hub shard naming). The engine
+  runs with external access off, only the downloaded files and the output directory allowed, a
+  bounded spill directory and its configuration locked. Held-out sources need a held-out output
+  split; an empty result, one past `row_cap` or past `max_output_bytes` (checked while written) is
+  refused and creates no repo. The receipt records the commit, rows, bytes, files and columns;
+  engine errors are reported by class and a fixed explanation only.
 - `strata_forge.datasets.readonly_sql.validate_read_only_sql`: the web app's read-only SQL
-  validator, ported rule for rule (one `SELECT` / `WITH` / `SUMMARIZE` over named relations only).
+  validator, ported rule for rule (one `SELECT` / `WITH` / `SUMMARIZE` over named relations only),
+  which also refuses `error()` and `PIVOT` / `UNPIVOT`.
+- `HFHubClient.repo_head` (visibility and head commit, `None` for a missing repo) and
+  `HFHubClient.replace_files(managed_pattern=, parent_commit=)` (replace exactly the files a
+  pattern matches, on top of a known parent the Hub checks).
 - The `[query]` extra (`duckdb>=1.2,<2`), included in `[all]`, and the `query,storage` leg of the
   clean-install matrix with a smoke check of the locked engine.
 

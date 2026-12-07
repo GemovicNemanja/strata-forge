@@ -224,6 +224,18 @@ commit = await hub.commit_staged(
 )
 # What the repo holds at a revision: size, git object id, LFS SHA-256.
 files = await hub.paths_info("me/llama-sft", ["model.safetensors"], revision=commit)
+# Visibility and head commit, or None when the repo does not exist (no repo is created).
+head = await hub.repo_head("me/run-results", repo_type="dataset")
+# One commit on top of a known parent: the files below replace exactly the existing files that
+# fully match `managed_pattern` (or start with a `managed` prefix); everything else carries over.
+# The Hub refuses the commit when the head is no longer `parent_commit`.
+commit = await hub.replace_files(
+    {"data/urgent-00000-of-00001.parquet": "./out/urgent.parquet"},
+    "me/run-results",
+    managed=(),
+    managed_pattern=re.compile(r"data/urgent-\d{5}-of-\d{5}\.parquet"),
+    parent_commit=head.commit,
+)
 ```
 
 ### Convenience push/pull

@@ -215,6 +215,31 @@ class TestTokenizer:
         assert ok("SELECT\t*\r\nFROM\fdataset\n") is None
 
 
+class TestValuesNeverBecomeNamesOrMessages:
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "WITH c AS (SELECT label, score FROM dataset) PIVOT c ON label USING avg(score)",
+            "SELECT * FROM dataset PIVOT (count(*) FOR label IN (0, 1))",
+            "SELECT * FROM (PIVOT dataset ON email USING sum(n))",
+            "WITH c AS (SELECT a, b FROM dataset) UNPIVOT c ON a, b INTO NAME k VALUE v",
+            "SELECT * FROM (UNPIVOT dataset ON COLUMNS(*) INTO NAME k VALUE v)",
+            "SELECT * FROM dataset PIVOT_WIDER ON label USING count(*)",
+            "SELECT * FROM (PIVOT_LONGER dataset ON a INTO NAME k VALUE v)",
+        ],
+    )
+    def test_pivot_and_unpivot_are_refused(self, sql: str) -> None:
+        assert "column names" in refused(sql)
+
+    def test_a_column_named_pivot_is_double_quoted(self) -> None:
+        assert ok('SELECT "pivot", "unpivot" FROM dataset') is None
+
+    def test_error_is_refused(self) -> None:
+        assert "Disallowed function" in refused("SELECT error(text) FROM dataset")
+        assert "Disallowed function" in refused('SELECT "error"(text) FROM dataset')
+        assert ok('SELECT "error" FROM dataset') is None
+
+
 class TestScope:
     def test_distinct_from_is_an_operator(self) -> None:
         assert ok("SELECT * FROM dataset WHERE label IS DISTINCT FROM score") is None
@@ -297,8 +322,6 @@ class TestScope:
         "FROM dataset QUALIFY rk <= 3",
         'SELECT extract(year FROM ts) AS y, substring("text" FROM 1 FOR 5) AS head FROM dataset',
         "SELECT unnest(string_split(\"text\", ' ')) AS word FROM dataset",
-        "WITH c AS (SELECT label, score FROM dataset) PIVOT c ON label USING avg(score)",
-        "SELECT * FROM dataset PIVOT (count(*) FOR label IN (0, 1))",
         "SELECT * FROM dataset WHERE \"text\" = '-- not a comment' OR \"text\" LIKE '%read_csv(%'",
         "SELECT * FROM dataset WHERE \"text\" = 'x; FROM ''https://h/x.parquet''' -- trailing",
         'SELECT "update", "from", "insert" FROM dataset',
