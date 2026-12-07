@@ -21,6 +21,11 @@ The public surface is:
   :func:`validate_mapping` / :func:`build_training_rows` /
   :func:`sft_text_field` / :class:`DatasetFormatError` — the
   dataset-shape declaration those callers map columns with.
+- :func:`model_shape` / :class:`ModelShape` / :class:`TrainingSetup` /
+  :func:`estimate_training_memory` / :func:`estimate_inference_memory` /
+  :class:`MemoryEstimate` / :class:`MemoryComponent` / :class:`MemoryFit`
+  -- a run's peak GPU memory, estimated from the model's metadata
+  with its breakdown and assumptions, before anything is downloaded.
 
 Heavy ML dependencies (``torch``, ``transformers``, ``trl``,
 ``peft``, ``datasets``, ``bitsandbytes``) ride behind the ``[finetuning]`` extra
@@ -44,6 +49,16 @@ from strata_forge.training.dataset_format import (
     validate_mapping,
 )
 from strata_forge.training.loading import HubToken, model_load_kwargs, tokenizer_load_kwargs
+from strata_forge.training.memory import (
+    MemoryComponent,
+    MemoryEstimate,
+    MemoryFit,
+    ModelShape,
+    TrainingSetup,
+    estimate_inference_memory,
+    estimate_training_memory,
+    model_shape,
+)
 from strata_forge.training.methods import (
     METHODS,
     MethodName,
@@ -96,9 +111,13 @@ __all__ = [
     "JsonlProgressWriter",
     "KTOConfig",
     "LoRAConfig",
+    "MemoryComponent",
+    "MemoryEstimate",
+    "MemoryFit",
     "MethodName",
     "MethodSpec",
     "MissingBitsAndBytesError",
+    "ModelShape",
     "ORPOConfig",
     "PackedSequence",
     "PreferenceRunResult",
@@ -113,6 +132,7 @@ __all__ = [
     "SeqClsResult",
     "SeqClsRunner",
     "Step0Error",
+    "TrainingSetup",
     "UnsupportedMethodError",
     "apply_chat_template",
     "build_training_rows",
@@ -120,7 +140,10 @@ __all__ = [
     "conversation_to_dicts",
     "conversation_to_text",
     "enabled_methods",
+    "estimate_inference_memory",
+    "estimate_training_memory",
     "model_load_kwargs",
+    "model_shape",
     "pack_sequences",
     "pick_format",
     "pick_method",
