@@ -934,6 +934,52 @@ def check_eval_spec() -> None:
             raise SmokeError(msg)
 
 
+def check_generate_eval_spec() -> None:
+    """A generate-then-score spec: the batch runner's spec for the generated system and the
+    evaluation runner's spec over the file it will push, both built by the runners' own models."""
+    from strata_forge.pipelines import eval_runner, generate_eval_runner
+
+    evaluation = eval_spec()["evaluation"]
+    settings = {k: v for k, v in evaluation.items() if k not in ("predictions", "compare_to")}
+    generated = {
+        "name": "candidate",
+        "model_id": _MODEL,
+        "model_revision": _SHA,
+        "template": "{premise}",
+        "column_mapping": {"premise": "col_premise", "hypothesis": "col_hypothesis"},
+        "hyperparams": {
+            "engine": "hf_classify",
+            "pair_template": "{hypothesis}",
+            "label_alias": {"0": "yes", "1": "no"},
+            "dtype": "float32",
+        },
+    }
+    spec_body = {
+        "dataset_id": _DATASET,
+        "dataset_commit_sha": _SHA,
+        "split": "test",
+        "evaluation": {
+            "settings": settings,
+            "systems": [{"generate": generated}, {"predictions": evaluation["compare_to"][0]}],
+        },
+        "output_repo_id": _OUTPUT,
+        "run_id": "smoke",
+    }
+    with run_config(spec_body):
+        spec = generate_eval_runner.load_spec()
+    (generation,) = spec.generations
+    run_spec = spec.generation_spec(generation)
+    if run_spec.hyperparams.id_column != "item_id" or run_spec.output_repo_id is not None:
+        msg = f"the generation spec reads {run_spec.hyperparams!r} -> {run_spec.output_repo_id!r}"
+        raise SmokeError(msg)
+    scoring = spec.scoring_spec("3" * 40)
+    if not isinstance(scoring, eval_runner.EvalSpec):
+        raise SmokeError("a gold-label run did not build an evaluation spec")
+    if scoring.evaluation.predictions.path != "outputs/candidate/results.parquet":
+        msg = f"the generated file is read from {scoring.evaluation.predictions.path!r}"
+        raise SmokeError(msg)
+
+
 #: The commits the integration check pins its synthetic gold split and scoring output to.
 _SCORING_SHA = "1" * 40
 _GOLD_SHA = "2" * 40
@@ -1780,6 +1826,12 @@ def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
             (
                 "evaluation reads an hf_classify scoring output as written",
                 check_eval_consumes_scoring_output,
+            )
+        )
+        checks.append(
+            (
+                "generate-then-score spec builds the runners' own specs",
+                check_generate_eval_spec,
             )
         )
     if {"finetuning", "serving", "scoring", "storage", "hf"} <= extras:
