@@ -793,14 +793,21 @@ async def _execute(
             card_path = outdir / "README.md"
             card_path.write_text(merged.text, encoding="utf-8")
             upload["README.md"] = card_path
-            pushed = await hub.replace_files(
-                {k: str(v) for k, v in upload.items()},
+            # Staged one file at a time (a large shard's content uploaded now, so a re-run does not
+            # send it again), then ONE commit that also deletes this split's previous shards.
+            staged = [
+                await hub.stage_file(local, path, out_repo, repo_type="dataset")
+                for path, local in upload.items()
+            ]
+            replaced = shard_regex(split)
+            deletions = [p for p in existing if replaced.fullmatch(p) and p not in upload]
+            pushed = await hub.commit_staged(
+                staged,
                 out_repo,
-                managed=(),
-                managed_pattern=shard_regex(split),
                 repo_type="dataset",
                 commit_message=f"save split {split} from a read-only query ({result['rows']} rows)",
                 parent_commit=parent,
+                deletions=deletions,
             )
     except RunError:
         raise
@@ -810,6 +817,9 @@ async def _execute(
     # The exact commit the push made, or None when the Hub reported none: the control plane
     # records a dataset version only from an exact commit.
     commit = commit_oid(pushed)
+    # When the parent already held exactly this content the Hub makes no commit and answers with
+    # the head it has: the save's content is at that commit, and the receipt says so.
+    already_present = commit is not None and commit == parent
     receipt = build_receipt(_KIND, manifest_path, (out_repo, commit), rows={split: result["rows"]})
     columns: list[dict[str, str]] = result["columns"]
     receipt["dataset_save"] = {
@@ -817,6 +827,7 @@ async def _execute(
         "config": merged.config,
         "held_out": split_class(split) == "held_out",
         "parent_commit": parent,
+        "already_present": already_present,
         "bytes": written,
         "files": relative,
         "columns": columns[:MAX_COLUMNS_RECORDED],

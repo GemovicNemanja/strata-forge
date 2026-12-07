@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import time
+import types
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -93,20 +94,25 @@ class _Hub:
         target.write_bytes(data)
         return target
 
-    async def replace_files(self, files: dict[str, str], repo_id: str, **kw: Any) -> str:
-        _Hub.calls.append(("replace_files", (sorted(files), repo_id, kw)))
+    async def stage_file(self, local: Path, path: str, repo_id: str, **_kw: Any) -> Any:
+        _Hub.calls.append(("stage", (repo_id, path)))
+        return types.SimpleNamespace(path_in_repo=path, content=Path(local).read_bytes())  # noqa: ASYNC240
+
+    async def commit_staged(self, staged: list[Any], repo_id: str, **kw: Any) -> str:
+        files = {s.path_in_repo: s.content for s in staged}
+        _Hub.calls.append(("commit_staged", (sorted(files), repo_id, kw)))
         state = _Hub.repos[repo_id]
         parent = kw["parent_commit"]
+        before = state["history"][state["head"]]
+        if all(before.get(k) == v for k, v in files.items()) and not set(kw["deletions"]) & set(
+            before
+        ):
+            return state["head"]  # nothing changes: no commit, the current head is answered
         if state["head"] != parent:
             msg = "A commit has happened since the parent commit (412)"
             raise RuntimeError(msg)
-        pattern: re.Pattern[str] = kw["managed_pattern"]
-        tree = {
-            path: data
-            for path, data in state["history"][parent].items()
-            if path in files or not pattern.fullmatch(path)
-        }
-        tree.update({name: Path(local).read_bytes() for name, local in files.items()})  # noqa: ASYNC240
+        tree = {p: d for p, d in before.items() if p not in kw["deletions"]}
+        tree.update(files)
         _Hub.commits += 1
         sha = f"{_Hub.commits:040x}"
         _Hub.add(repo_id, sha, tree)
@@ -242,7 +248,7 @@ async def test_a_join_over_pinned_sources_is_saved_in_one_commit(
     # The repo is created only after the query has a result, never before a source is read.
     order = [c[0] for c in _Hub.calls if c[0] in {"download", "create_repo"}]
     assert order.index("create_repo") > max(i for i, n in enumerate(order) if n == "download")
-    ((_, (files, repo, kw)),) = _called("replace_files")
+    ((_, (files, repo, kw)),) = _called("commit_staged")
     assert repo == _OUT
     assert files == [
         "README.md",
@@ -251,9 +257,8 @@ async def test_a_join_over_pinned_sources_is_saved_in_one_commit(
         "saves/train/query.sql",
     ]
     assert kw["parent_commit"] == "1" * 40  # the head of the repo the save just created
-    assert kw["managed"] == ()
-    assert kw["managed_pattern"].fullmatch("data/train-00003-of-00004.parquet")
-    assert not kw["managed_pattern"].fullmatch("data/train-extra-00000-of-00001.parquet")
+    assert kw["deletions"] == []
+    assert kw["repo_type"] == "dataset"
     pushed = _Hub.head_files(_OUT)
     assert [r[0] for r in _rows(run, pushed["data/train-00000-of-00001.parquet"])] == [2, 4, 8, 10]
     assert pushed["saves/train/query.sql"] == (_JOIN + "\n").encode("utf-8")
@@ -284,6 +289,7 @@ async def test_a_join_over_pinned_sources_is_saved_in_one_commit(
         {"name": "text", "type": "VARCHAR"},
     ]
     assert saved["parent_commit"] == "1" * 40
+    assert saved["already_present"] is False
     # The digest is of the exact bytes committed as query.sql.
     expected = hashlib.sha256(pushed["saves/train/query.sql"]).hexdigest()
     assert saved["query_sha256"] == expected == manifest["query_sha256"]
@@ -357,7 +363,7 @@ async def test_a_query_that_is_not_read_only_is_refused_before_anything_is_fetch
     message = _error(run)
     assert "not a read-only query over the sources" in message
     assert reason in message
-    assert not _called("list", "download", "replace_files", "create_repo", "repo_head")
+    assert not _called("list", "download", "commit_staged", "create_repo", "repo_head")
 
 
 @pytest.mark.parametrize(
@@ -395,7 +401,7 @@ async def test_a_spec_that_could_leak_or_relabel_data_is_refused(
     _launch(monkeypatch, run, _spec("SELECT * FROM tickets") | change)
     assert await ds.main() == 1
     assert reason in _error(run)
-    assert not _called("download", "replace_files")
+    assert not _called("download", "commit_staged")
 
 
 _TWO_SPLITS = (
@@ -440,7 +446,7 @@ async def test_a_source_file_must_belong_to_its_declared_split_at_its_commit(
     assert await ds.main() == 1
     assert reason in _error(run)
     assert all(c[1][1] == "README.md" for c in _called("download"))
-    assert not _called("create_repo", "replace_files")
+    assert not _called("create_repo", "commit_staged")
 
 
 async def test_a_card_that_names_the_split_admits_its_files(
@@ -490,7 +496,7 @@ async def test_a_new_split_of_a_source_repo_keeps_every_other_split(
     )
     _launch(monkeypatch, run, spec)
     assert await ds.main() == 0
-    ((_, (_files, _repo, kw)),) = _called("replace_files")
+    ((_, (_files, _repo, kw)),) = _called("commit_staged")
     assert kw["parent_commit"] == _SHA
     after = _Hub.head_files("org/tickets")
     for path in ("data/train-00000-of-00002.parquet", "data/train-00001-of-00002.parquet"):
@@ -522,8 +528,13 @@ async def test_a_split_that_was_read_may_be_saved_as_its_new_version(
     )
     _launch(monkeypatch, run, spec)
     assert await ds.main() == 0
-    ((_, (_files, _repo, kw)),) = _called("replace_files")
+    ((_, (_files, _repo, kw)),) = _called("commit_staged")
     assert kw["parent_commit"] == _SHA
+    # The two shards read are deleted in the same commit that adds the new version's one.
+    assert sorted(kw["deletions"]) == [
+        "data/train-00000-of-00002.parquet",
+        "data/train-00001-of-00002.parquet",
+    ]
     files = _Hub.head_files("org/tickets")
     for old in before:
         assert old not in files  # the two shards read are replaced by the new version's one
@@ -549,7 +560,7 @@ async def test_an_existing_split_the_save_did_not_read_is_not_overwritten(
     _launch(monkeypatch, run, _spec("SELECT * FROM tickets") | spec)
     assert await ds.main() == 1
     assert "did not read it" in _error(run)
-    assert not _called("replace_files")
+    assert not _called("commit_staged")
     assert (
         _Hub.head_files("org/tickets")["data/test-00000-of-00001.parquet"] == b"a sealed test split"
     )
@@ -571,7 +582,7 @@ async def test_a_moved_head_refuses_the_commit(
     assert await ds.main() == 1
     assert "has moved past the pinned commit 0123456" in _error(run)
     # Found before the query: nothing was downloaded or pushed.
-    assert not _called("download", "replace_files")
+    assert not _called("download", "commit_staged")
     assert _Hub.repos["org/tickets"]["head"] == "f" * 40
 
 
@@ -582,7 +593,7 @@ async def test_a_repo_whose_other_files_the_card_does_not_describe_is_not_writte
     _launch(monkeypatch, run, _spec(_JOIN))
     assert await ds.main() == 1
     assert "does not describe (train.csv)" in _error(run)
-    assert not _called("replace_files")
+    assert not _called("commit_staged")
 
 
 async def test_a_public_output_repo_is_refused_before_any_source_is_read(
@@ -611,7 +622,7 @@ async def test_an_empty_result_creates_no_repo_and_pushes_nothing(
     _launch(monkeypatch, run, _spec("SELECT * FROM tickets WHERE ticket < 0"))
     assert await ds.main() == 1
     assert "no rows" in _error(run)
-    assert not _called("create_repo", "replace_files")
+    assert not _called("create_repo", "commit_staged")
     assert _OUT not in _Hub.repos
 
 
@@ -621,7 +632,7 @@ async def test_a_result_past_the_row_cap_is_not_saved(
     _launch(monkeypatch, run, _spec("SELECT * FROM tickets", row_cap=11))
     assert await ds.main() == 1
     assert "row cap (11 rows)" in _error(run)
-    assert not _called("create_repo", "replace_files")
+    assert not _called("create_repo", "commit_staged")
     assert not (run["home"] / "strata-dataset-saves" / "run7" / "data").exists()
 
 
@@ -635,7 +646,7 @@ async def test_a_result_past_the_output_cap_is_not_saved(
     _launch(monkeypatch, run, _spec(sql, max_output_bytes=1024**2))
     assert await ds.main() == 1
     assert "output cap (1048576 bytes)" in _error(run)
-    assert not _called("create_repo", "replace_files")
+    assert not _called("create_repo", "commit_staged")
 
 
 async def test_an_engine_error_leaves_no_row_value_in_the_run_record(
@@ -649,7 +660,7 @@ async def test_an_engine_error_leaves_no_row_value_in_the_run_record(
         "query asks for"
     )
     assert _SECRET_TEXT not in run["progress"].read_text()
-    assert not _called("create_repo", "replace_files")
+    assert not _called("create_repo", "commit_staged")
 
 
 async def test_a_failed_push_says_where_the_result_is(
@@ -658,13 +669,28 @@ async def test_a_failed_push_says_where_the_result_is(
     async def _refuse(*_a: Any, **_kw: Any) -> str:
         raise RuntimeError(f"push refused for {_TOKEN}")
 
-    monkeypatch.setattr(_Hub, "replace_files", _refuse)
+    monkeypatch.setattr(_Hub, "commit_staged", _refuse)
     _launch(monkeypatch, run, _spec(_JOIN))
     assert await ds.main() == 1
     message = _error(run)
     assert "the push failed" in message
     assert "strata-dataset-saves/run7" in message
     assert _TOKEN not in run["progress"].read_text()
+
+
+async def test_a_commit_the_hub_did_not_make_is_recorded_as_already_present(
+    monkeypatch: pytest.MonkeyPatch, run: dict[str, Any]
+) -> None:
+    async def _no_op(self: Any, staged: list[Any], repo_id: str, **kw: Any) -> str:
+        del self, staged, repo_id
+        return kw["parent_commit"]  # the Hub held this content already and answered its head
+
+    monkeypatch.setattr(_Hub, "commit_staged", _no_op)
+    _launch(monkeypatch, run, _spec(_JOIN))
+    assert await ds.main() == 0
+    receipt = json.loads((run["job"] / "receipt.json").read_text())
+    assert receipt["dataset_save"]["already_present"] is True
+    assert receipt["output"]["commit_sha"] == receipt["dataset_save"]["parent_commit"]
 
 
 async def test_without_a_run_id_the_job_directory_is_never_cleared(

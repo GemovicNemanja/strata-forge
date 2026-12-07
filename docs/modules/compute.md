@@ -1012,12 +1012,15 @@ The run proceeds in this order:
    statements, and the interrupt is repeated until the worker has stopped, so a
    stop that lands between two statements still ends the next one.
 5. Only then is the output repo created private when missing.
-6. ONE commit (``HFHubClient.replace_files`` with ``parent_commit``) builds on
-   the source's pinned commit when the output repo is a source, else on the
-   head read just before. The Hub refuses it when the head has moved. The
-   commit writes:
-   - the shards, replacing exactly this split's previous Hub-named shards
-     (``data/<split>-\d{5}-of-\d{5}.parquet``);
+6. Every file is staged (``HFHubClient.stage_file``: a large shard's content
+   is uploaded now, and content the Hub already holds is not sent again), then
+   ONE commit (``HFHubClient.commit_staged`` with ``parent_commit`` and
+   ``deletions``) builds on the source's pinned commit when the output repo is a
+   source, else on the head read just before. The Hub refuses it when the head
+   has moved; when the parent already held exactly this content the Hub makes no
+   commit, and the receipt records ``already_present``. The commit writes:
+   - the shards, deleting exactly this split's previous Hub-named shards
+     (``data/<split>-\d{5}-of-\d{5}.parquet``) in the same commit;
    - ``saves/<split>/query.sql``, the statement as UTF-8;
    - ``saves/<split>/manifest.json``, kind ``dataset_save``: the SHA-256 of
      the ``query.sql`` bytes committed, every source pin and file list,
@@ -1049,7 +1052,7 @@ The run proceeds in this order:
 exact commit (``commit_oid``) and ``rows`` for the split. Its ``dataset_save``
 block holds:
 
-- ``split``, ``config``, ``held_out`` and ``parent_commit``;
+- ``split``, ``config``, ``held_out``, ``parent_commit`` and ``already_present``;
 - ``bytes`` and ``files``;
 - ``columns`` (at most 1,024, with ``columns_total``);
 - ``query_sha256``, ``holdout_sources`` and the source pins.

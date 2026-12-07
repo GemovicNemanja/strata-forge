@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 import sys
 import types
 from pathlib import Path
@@ -118,6 +117,30 @@ class TestStagedCommit:
         )
         assert hub.commits == [oid]
         assert hub.committed("config.json") == b"{}"
+
+    async def test_deletions_land_in_the_same_commit(
+        self, hub: fake_hub.Hub, tmp_path: Path
+    ) -> None:
+        client = HFHubClient(token="hf_x")
+        old = tmp_path / "old.json"
+        old.write_text("{}")
+        await client.commit_staged(
+            [await client.stage_file(old, "data/old.json", "me/m")], "me/m", commit_message="m"
+        )
+        new = tmp_path / "new.json"
+        new.write_text("[]")
+        head = hub.head
+        oid = await client.commit_staged(
+            [await client.stage_file(new, "data/new.json", "me/m")],
+            "me/m",
+            commit_message="m",
+            parent_commit=head,
+            deletions=["data/old.json"],
+        )
+        assert hub.commits[-1] == oid
+        assert hub.committed("data/new.json") == b"[]"
+        assert hub.committed("data/old.json") is None
+        assert hub.committed("data/old.json", head) == b"{}"
 
     async def test_a_regular_file_is_committed_from_the_bytes_that_were_hashed(
         self, hub: fake_hub.Hub, tmp_path: Path
@@ -340,58 +363,6 @@ class TestRepoLifecycle:
             ("add", {"path_in_repo": "manifest.json", "path_or_fileobj": "/o/m.json"}),
             ("delete", {"path_in_repo": "data/old-0.parquet"}),
         ]
-
-    async def test_replace_files_manages_a_pattern_at_a_parent_commit(
-        self, fake_hf: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        client = HFHubClient()
-        await client.create_repo("me/ds")
-        api = fake_hf["last_api"]
-        listed: list[dict[str, object]] = []
-
-        def _listing(**kw: object) -> list[str]:
-            listed.append(kw)
-            return [
-                "README.md",
-                "data/train-00000-of-00001.parquet",
-                "data/urgent-00000-of-00002.parquet",
-                "data/urgent-00001-of-00002.parquet",
-                "data/urgent-extra-00000-of-00001.parquet",
-            ]
-
-        monkeypatch.setattr(api, "list_repo_files", _listing)
-        parent = "a" * 40
-        await client.replace_files(
-            {"data/urgent-00000-of-00001.parquet": "/o/u.parquet"},
-            "me/ds",
-            managed=(),
-            managed_pattern=re.compile(r"data/urgent-\d{5}-of-\d{5}\.parquet"),
-            parent_commit=parent,
-        )
-        assert listed[-1]["revision"] == parent
-        (_, commit) = api.calls[-1]
-        assert commit["parent_commit"] == parent
-        assert "revision" not in commit
-        assert commit["operations"] == [
-            (
-                "add",
-                {
-                    "path_in_repo": "data/urgent-00000-of-00001.parquet",
-                    "path_or_fileobj": "/o/u.parquet",
-                },
-            ),
-            ("delete", {"path_in_repo": "data/urgent-00000-of-00002.parquet"}),
-            ("delete", {"path_in_repo": "data/urgent-00001-of-00002.parquet"}),
-        ]
-
-    async def test_replace_files_takes_a_parent_commit_or_a_branch(
-        self, fake_hf: dict[str, Any]
-    ) -> None:
-        del fake_hf
-        with pytest.raises(ValueError, match="not both"):
-            await HFHubClient().replace_files(
-                {"a": "/a"}, "me/ds", managed=(), branch="b", parent_commit="a" * 40
-            )
 
     async def test_repo_head_reads_visibility_and_commit_and_none_when_missing(
         self, fake_hf: dict[str, Any], monkeypatch: pytest.MonkeyPatch

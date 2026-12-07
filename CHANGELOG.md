@@ -91,9 +91,9 @@ to `dev`; cutting a release renames that heading to the version and its date (se
 - `strata_forge.datasets.readonly_sql.validate_read_only_sql`: the web app's read-only SQL
   validator, ported rule for rule (one `SELECT` / `WITH` / `SUMMARIZE` over named relations only),
   which also refuses `error()` and `PIVOT` / `UNPIVOT`.
-- `HFHubClient.repo_head` (visibility and head commit, `None` for a missing repo) and
-  `HFHubClient.replace_files(managed_pattern=, parent_commit=)` (replace exactly the files a
-  pattern matches, on top of a known parent the Hub checks).
+- `HFHubClient.repo_head` (visibility and head commit, `None` for a missing repo, where
+  `head_commit` raises) and `HFHubClient.commit_staged(deletions=)` (paths removed in the same
+  commit as the staged files).
 - The `[query]` extra (`duckdb>=1.2,<2`), included in `[all]`, and the `query,storage` leg of the
   clean-install matrix with a smoke check of the locked engine.
 
