@@ -7,7 +7,8 @@ commit, each read as one named view), the statement, a private output repo and t
 A save is for a result too large to build in a browser: the rows never pass through the control
 plane. On the machine:
 
-1. The output repo is looked up, never created yet: a public one is refused.
+1. The output repo is looked up, never created yet: a public one is refused, and when it is also a
+   source its head must still be the commit it is read at.
 2. Every source is checked at its commit: each listed file must exist there and belong to the
    source's declared split, by the card's ``data_files`` at that commit or, with none, by the
    Hub's shard naming (:func:`~strata_forge.pipelines._dataset_card.check_split_files`). Then
@@ -31,8 +32,10 @@ plane. On the machine:
 
 Held-out data stays held out, as in a dataset recipe: a save that reads any split not classified
 as training (:func:`~strata_forge.datasets.recipe.split_class`) must name its output split as held
-out. Every declared source counts as read. Saving into a source's own repo needs an output split
-that differs from every source split.
+out. Every declared source counts as read. A save never overwrites a split it did not read: an
+output split that already exists in the output repo is replaced only when the save read that split
+from that repo (filter ``train``, save it as the new ``train``). The split is written into the
+card's default config, which the receipt names.
 
 ``receipt.json`` in the job's working directory records the output repo and the exact commit, the
 row count, the bytes written, the files, and the columns with their types; it holds no row value.
@@ -47,6 +50,7 @@ import hashlib
 import re
 import shutil
 import sys
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -119,6 +123,8 @@ MAX_COLUMNS_RECORDED = 1024
 _DOWNLOAD_CONCURRENCY = 4
 #: How often the running query's output size and time are checked.
 _WATCH_INTERVAL_S = 1.0
+#: How often a stopping worker is interrupted again until it has stopped.
+_INTERRUPT_POLL_S = 0.05
 # The view the result is written from. A hyphen keeps it out of every source name.
 _RESULT_VIEW = "strata-save-result"
 _PACKAGES = ("duckdb", "huggingface_hub")
@@ -263,18 +269,9 @@ class DatasetSaveSpec(BaseModel):
         if problem is not None:
             msg = f"the query is not a read-only query over the sources: {problem}"
             raise ValueError(msg)
-        own = self.own_sources
-        if own:
-            if len({s.revision for s in own}) != 1:
-                msg = "the output repo is read at two commits; a save into it needs one parent"
-                raise ValueError(msg)
-            clashing = sorted({s.split for s in self.sources if s.split == self.output_split})
-            if clashing:
-                msg = (
-                    f"the output repo is also a source, so the output split must differ from "
-                    f"every source split; {clashing[0]!r} is read by this save"
-                )
-                raise ValueError(msg)
+        if len({s.revision for s in self.own_sources}) > 1:
+            msg = "the output repo is read at two commits; a save into it needs one parent"
+            raise ValueError(msg)
         held = self.holdout_sources
         if held and split_class(self.output_split) != "held_out":
             msg = (
@@ -486,9 +483,24 @@ def _dir_bytes(path: Path) -> int:
     return total
 
 
-def _run_query(con: Any, spec: DatasetSaveSpec, data_dir: Path) -> dict[str, Any]:
-    """Run the statement once, write it as shards, and count what was written."""
+def _run_query(
+    con: Any, spec: DatasetSaveSpec, data_dir: Path, stop: threading.Event | None = None
+) -> dict[str, Any]:
+    """Run the statement once, write it as shards, and count what was written.
+
+    ``stop`` is checked before every statement: an interrupt reaches only a statement that is
+    running, so a stop that lands between two of them must keep the next one from starting.
+    """
+    halt = stop if stop is not None else threading.Event()
+
+    def _go_on() -> None:
+        if halt.is_set():
+            msg = "the query was stopped"
+            raise RunError(msg)
+
+    _go_on()
     _single_select(con, spec.sql)
+    _go_on()
     result = con.sql(spec.sql)
     if result is None:  # pragma: no cover - a SELECT always yields a relation
         msg = "the query returned no relation"
@@ -498,7 +510,9 @@ def _run_query(con: Any, spec: DatasetSaveSpec, data_dir: Path) -> dict[str, Any
         for name, kind in zip(result.columns, result.types, strict=True)
     ]
     # One row past the cap is enough to know the cap was passed, and is all that is written.
+    _go_on()
     result.limit(spec.row_cap + 1).create_view(_RESULT_VIEW)
+    _go_on()
     con.execute(
         f"COPY (FROM {_identifier(_RESULT_VIEW)}) TO {_literal(str(data_dir))} "
         f"(FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {ROW_GROUP_ROWS}, "
@@ -508,14 +522,22 @@ def _run_query(con: Any, spec: DatasetSaveSpec, data_dir: Path) -> dict[str, Any
     files = _shards(data_dir, spec.output_split)
     rows = 0
     if files:
+        _go_on()
         counted = con.read_parquet([str(p) for p in files]).aggregate("count(*)").fetchone()
         rows = int(counted[0]) if counted else 0
     return {"columns": columns, "files": files, "rows": rows}
 
 
-async def _settle(work: asyncio.Future[Any]) -> None:
-    """Wait for an interrupted worker to stop, and take its exception so nothing reports it."""
-    await asyncio.wait({work})
+async def _settle(work: asyncio.Future[Any], con: Any, stop: threading.Event) -> None:
+    """Stop the worker and wait for it, taking its exception so nothing reports it.
+
+    The stop flag keeps a statement the worker has not begun from starting, and the interrupt
+    is repeated while it runs, because an interrupt sent between two statements reaches neither.
+    """
+    stop.set()
+    while not work.done():
+        con.interrupt()
+        await asyncio.wait({work}, timeout=_INTERRUPT_POLL_S)
     if not work.cancelled():
         work.exception()
 
@@ -528,7 +550,8 @@ async def _execute_query(
     duckdb: Any = __import__("duckdb")
     loop = asyncio.get_running_loop()
     deadline = loop.time() + spec.timeout_s
-    work = asyncio.ensure_future(asyncio.to_thread(_run_query, con, spec, data_dir))
+    stop = threading.Event()
+    work = asyncio.ensure_future(asyncio.to_thread(_run_query, con, spec, data_dir, stop))
     stopped: str | None = None
     try:
         async with ticking_phase(phase, "Running the query", stage="run"):
@@ -544,13 +567,11 @@ async def _execute_query(
                         "while it was written, and the query was stopped"
                     )
                 if stopped is not None:
-                    con.interrupt()
-                    await _settle(work)
+                    await _settle(work, con, stop)
                     raise RunError(stopped)
                 await asyncio.wait({work}, timeout=min(_WATCH_INTERVAL_S, remaining))
     except asyncio.CancelledError:
-        con.interrupt()
-        await _settle(work)
+        await _settle(work, con, stop)
         raise
     try:
         return work.result()
@@ -682,8 +703,16 @@ async def _execute(
                 "repo. Make it private or choose another output repo"
             )
             raise RunError(msg)
-        if head is None and spec.own_sources:
+        own = spec.own_sources
+        if own and head is None:
             msg = f"the output repo {out_repo} is a source but could not be read"
+            raise RunError(msg)
+        if own and head is not None and head.commit != own[0].revision:
+            # The commit would be refused at push time anyway; failing here spares the query.
+            msg = (
+                f"the output repo {out_repo} has moved past the pinned commit "
+                f"{own[0].revision[:7]} it is read at; pin its head and save again"
+            )
             raise RunError(msg)
 
     workdir = Path.cwd()
@@ -751,12 +780,18 @@ async def _execute(
             parent, existing, card = await _parent(spec, hub, out_repo)
             try:
                 merged = merge_card(
-                    card, existing, split, relative, list(upload), _new_card_body(spec)
+                    card,
+                    existing,
+                    split,
+                    relative,
+                    list(upload),
+                    _new_card_body(spec),
+                    may_replace=any(s.split == split for s in spec.own_sources),
                 )
             except CardError as exc:
                 raise RunError(f"the save cannot update the repo's card: {exc}") from None
             card_path = outdir / "README.md"
-            card_path.write_text(merged, encoding="utf-8")
+            card_path.write_text(merged.text, encoding="utf-8")
             upload["README.md"] = card_path
             pushed = await hub.replace_files(
                 {k: str(v) for k, v in upload.items()},
@@ -779,6 +814,7 @@ async def _execute(
     columns: list[dict[str, str]] = result["columns"]
     receipt["dataset_save"] = {
         "split": split,
+        "config": merged.config,
         "held_out": split_class(split) == "held_out",
         "parent_commit": parent,
         "bytes": written,

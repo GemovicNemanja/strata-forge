@@ -78,9 +78,11 @@ to `dev`; cutting a release renames that heading to the version and its date (se
   a private dataset repo in ONE commit on a known parent: `data/<split>-NNNNN-of-NNNNN.parquet`
   (replacing only that split's previous shards), `saves/<split>/query.sql`,
   `saves/<split>/manifest.json` (kind `dataset_save`) and the card with the split's `data_files`
-  merged in; every other split carries over. The output repo may be a source (a new version of a
-  dataset) when the output split differs from every source split. Every source file must belong
-  to its declared split at its commit (the card's `data_files`, else Hub shard naming). The engine
+  merged into the card's default config; every other split carries over. The output repo may be a
+  source (a new version of a dataset, its head still the pinned commit); an existing split is
+  replaced only when the save read it. Every source file must belong to its declared split at its
+  commit (the card's `data_files`, matched without backtracking, else Hub shard naming at the full
+  path). The engine
   runs with external access off, only the downloaded files and the output directory allowed, a
   bounded spill directory and its configuration locked. Held-out sources need a held-out output
   split; an empty result, one past `row_cap` or past `max_output_bytes` (checked while written) is

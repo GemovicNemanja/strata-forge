@@ -12,23 +12,29 @@ in a way the Hub would not:
   split is listed by its exact file paths, and a merge that would make any other split or config
   read the save's files (or that cannot tell what the repo's other files are) is refused.
 
-Patterns follow the Hub's ``data_files`` globs: ``*`` and ``?`` stay inside one path segment,
-``**`` crosses segments, ``[...]`` is a character class. Pure: text in, text out.
+Patterns follow the Hub's ``data_files`` globs: ``*`` and ``?`` stay inside one path segment, a
+``**`` segment matches any number of segments, ``[...]`` is a character class. They are matched
+without regular expressions or backtracking (:func:`glob_match`, quadratic at worst), because a
+card is third-party text and a crafted pattern must not stall a run; a pattern longer than
+``MAX_PATTERN_CHARS`` or with a malformed class is a :class:`CardError`. Pure: text in, text out.
 """
 
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Any, cast
 
 import yaml
 
 __all__ = [
     "DATA_EXTENSIONS",
+    "MAX_PATTERN_CHARS",
     "CardError",
+    "MergedCard",
     "card_parts",
     "check_split_files",
-    "glob_regex",
+    "glob_match",
     "merge_card",
     "shard_regex",
 ]
@@ -80,44 +86,145 @@ def shard_regex(split: str) -> re.Pattern[str]:
     return re.compile(rf"data/{re.escape(split)}-\d{{5}}-of-\d{{5}}\.parquet")
 
 
-def glob_regex(pattern: str) -> re.Pattern[str]:
-    """A Hub ``data_files`` glob as an anchored regex over repo paths."""
-    text = pattern.removeprefix("./")
-    out: list[str] = []
+#: The longest ``data_files`` pattern a card may hold.
+MAX_PATTERN_CHARS = 1024
+
+type _Token = str | tuple[bool, tuple[tuple[str, str], ...]] | None
+# A segment token: a literal character, a class ``(negated, ranges)``, ``"?"`` as ANY, or ``None``
+# for ``*``. ``"?"`` itself is never a literal here: a literal ``?`` cannot appear in a repo path.
+_ANY = "?"
+
+
+def _class(
+    text: str, start: int, pattern: str
+) -> tuple[tuple[bool, tuple[tuple[str, str], ...]], int]:
+    """The class opening at ``text[start]`` (a ``[``) and the index after its ``]``."""
+    i = start + 1
+    negate = i < len(text) and text[i] in "!^"
+    if negate:
+        i += 1
+    ranges: list[tuple[str, str]] = []
+    first = True
+    while i < len(text) and (text[i] != "]" or first):
+        lo = text[i]
+        if i + 2 < len(text) and text[i + 1] == "-" and text[i + 2] != "]":
+            hi = text[i + 2]
+            if hi < lo:
+                msg = f"data_files pattern {pattern!r} has a reversed range"
+                raise CardError(msg)
+            ranges.append((lo, hi))
+            i += 3
+        else:
+            ranges.append((lo, lo))
+            i += 1
+        first = False
+    if i >= len(text) or not ranges:
+        msg = f"data_files pattern {pattern!r} has an unclosed or empty character class"
+        raise CardError(msg)
+    return (negate, tuple(ranges)), i + 1
+
+
+def _segment_tokens(text: str, pattern: str) -> list[_Token]:
+    tokens: list[_Token] = []
     i = 0
     while i < len(text):
         ch = text[i]
-        if text.startswith("**", i):
-            out.append(".*")
-            i += 2
-            if i < len(text) and text[i] == "/":
-                out[-1] = "(?:.*/)?"
-                i += 1
-            continue
         if ch == "*":
-            out.append("[^/]*")
+            if not tokens or tokens[-1] is not None:
+                tokens.append(None)
+            i += 1
         elif ch == "?":
-            out.append("[^/]")
+            tokens.append(_ANY)
+            i += 1
         elif ch == "[":
-            close = text.find("]", i + 1)
-            if close < 0:
-                out.append(re.escape(ch))
-            else:
-                body = text[i + 1 : close]
-                negate = body.startswith("!")
-                body = body[1:] if negate else body
-                out.append("[" + ("^" if negate else "") + body.replace("\\", "\\\\") + "]")
-                i = close
+            klass, i = _class(text, i, pattern)
+            tokens.append(klass)
         else:
-            out.append(re.escape(ch))
-        i += 1
-    return re.compile("".join(out))
+            tokens.append(ch)
+            i += 1
+    return tokens
+
+
+def _token_matches(token: _Token, ch: str) -> bool:
+    if token == _ANY:
+        return True
+    if isinstance(token, tuple):
+        negate, ranges = token
+        return any(lo <= ch <= hi for lo, hi in ranges) != negate
+    return token == ch
+
+
+def _segment_match(tokens: list[_Token], name: str) -> bool:
+    """Wildcard matching of one path segment, greedy with one star mark: no backtracking stack."""
+    ti = ni = 0
+    star = -1
+    mark = 0
+    while ni < len(name):
+        if ti < len(tokens) and tokens[ti] is not None and _token_matches(tokens[ti], name[ni]):
+            ti += 1
+            ni += 1
+        elif ti < len(tokens) and tokens[ti] is None:
+            star = ti
+            mark = ni
+            ti += 1
+        elif star >= 0:
+            ti = star + 1
+            mark += 1
+            ni = mark
+        else:
+            return False
+    while ti < len(tokens) and tokens[ti] is None:
+        ti += 1
+    return ti == len(tokens)
+
+
+def _compile(pattern: str) -> list[list[_Token] | None]:
+    """A pattern as its segments; ``None`` is a ``**`` segment. Raises :class:`CardError`."""
+    if len(pattern) > MAX_PATTERN_CHARS:
+        msg = f"a data_files pattern is longer than {MAX_PATTERN_CHARS} characters"
+        raise CardError(msg)
+    segments: list[list[_Token] | None] = []
+    for part in pattern.removeprefix("./").split("/"):
+        if part == "**":
+            if not segments or segments[-1] is not None:
+                segments.append(None)
+        else:
+            # A `**` inside a segment matches as `*` does: it never crosses a `/`.
+            segments.append(_segment_tokens(part, pattern))
+    return segments
+
+
+def glob_match(pattern: str, path: str) -> bool:
+    """Whether ``path`` matches the Hub ``data_files`` glob ``pattern``.
+
+    Matched segment by segment over a table of (pattern segment, path segment) positions, so the
+    cost is bounded by the product of their lengths whatever the pattern holds. Raises
+    :class:`CardError` for a pattern that is too long or has a malformed class.
+    """
+    segments = _compile(pattern)
+    names = path.split("/")
+    # reach[j]: the pattern's first i segments can match the path's first j segments.
+    reach = [True] + [False] * len(names)
+    for segment in segments:
+        nxt = [False] * (len(names) + 1)
+        if segment is None:
+            seen = False
+            for j in range(len(names) + 1):
+                seen = seen or reach[j]
+                nxt[j] = seen
+        else:
+            for j in range(len(names)):
+                if reach[j] and _segment_match(segment, names[j]):
+                    nxt[j + 1] = True
+        reach = nxt
+    return reach[len(names)]
 
 
 def card_parts(text: str | None) -> tuple[dict[str, Any], str]:
     """The card's YAML front matter (``{}`` when it has none) and the body after it."""
     if not text:
         return {}, ""
+    text = text.removeprefix("\ufeff")
     found = _FRONT.match(text)
     if found is None:
         return {}, text
@@ -193,7 +300,7 @@ def _pick(configs: list[dict[str, Any]], name: str | None) -> dict[str, Any] | N
 
 
 def _matches(path: str, patterns: list[str]) -> bool:
-    return any(glob_regex(p).fullmatch(path) for p in patterns)
+    return any(glob_match(p, path) for p in patterns)
 
 
 def check_split_files(
@@ -203,30 +310,33 @@ def check_split_files(
 
     With ``configs`` in the card, every file must match a ``data_files`` pattern of ``split`` in
     the chosen config (``config``, else the one marked default, else ``default``, else the only
-    one) and no pattern of another split there. With none, every file must be named as the Hub
-    names a shard of ``split``: ``<split>-NNNNN-of-NNNNN.parquet``.
+    one) and no pattern of another split there. With none, every file must be a Hub-named shard
+    of ``split`` at its full path: ``data/<split>-NNNNN-of-NNNNN.parquet``.
     """
     try:
-        meta, _ = card_parts(card)
-        configs = _configs(meta)
+        return _split_problem(card, config, split, files)
     except CardError as exc:
         return str(exc)
+
+
+def _split_problem(
+    card: str | None, config: str | None, split: str, files: list[str]
+) -> str | None:
+    meta, _ = card_parts(card)
+    configs = _configs(meta)
     if configs is None:
-        named = re.compile(rf"{re.escape(split)}-\d{{5}}-of-\d{{5}}\.parquet")
-        stray = [f for f in files if not named.fullmatch(f.rsplit("/", 1)[-1])]
+        named = shard_regex(split)
+        stray = [f for f in files if not named.fullmatch(f)]
         if stray:
             return (
-                f"{len(stray)} file(s) are not named as shards of split {split!r} "
-                f"({split}-NNNNN-of-NNNNN.parquet), and the card lists no data_files"
+                f"{len(stray)} file(s) are not shards of split {split!r} "
+                f"(data/{split}-NNNNN-of-NNNNN.parquet), and the card lists no data_files"
             )
         return None
     chosen = _pick(configs, config)
     if chosen is None:
         return f"the dataset card has no config {config or 'marked default'}"
-    try:
-        entries = _entries(chosen)
-    except CardError as exc:
-        return str(exc)
+    entries = _entries(chosen)
     own = [p for s, ps in entries if s == split for p in ps]
     if not own:
         return f"the dataset card lists no data_files for split {split!r}"
@@ -245,6 +355,14 @@ def _data_like(path: str) -> bool:
     return any(name.endswith(ext) for ext in DATA_EXTENSIONS)
 
 
+@dataclass(frozen=True, slots=True)
+class MergedCard:
+    """The card a save commits, and the config its split was written into."""
+
+    text: str
+    config: str
+
+
 def merge_card(
     card: str | None,
     existing: list[str],
@@ -252,19 +370,31 @@ def merge_card(
     shards: list[str],
     owned: list[str],
     body: str,
-) -> str:
+    *,
+    may_replace: bool,
+) -> MergedCard:
     """The card after this save: ``split`` listed by its exact ``shards``, everything else kept.
 
     ``existing`` are the repo's paths at the parent commit and ``owned`` every path the save
-    writes. With ``configs`` in the card, the default config's entry for ``split`` is replaced;
-    with none, the repo's other splits are listed from their Hub-named shards, and any other
-    data-like file is refused, since the Hub would have read it under a naming rule this save
-    would turn off. Any other split or config whose patterns would match a path the save writes
-    is refused, so no other split's content changes. ``body`` is used only for a new card.
+    writes. The split is written into the card's default config: the config marked ``default``,
+    else the one named ``default``, else the only config, else a new ``default`` config. With no
+    ``configs`` in the card, the repo's other splits are listed from their Hub-named shards, and
+    any other data-like file is refused, since the Hub would have read it under a naming rule this
+    save would turn off.
+
+    Refused, so that no other split's content changes and nothing is overwritten unseen:
+
+    - ``split`` already exists (in the default config, or as Hub-named shards) and
+      ``may_replace`` is false, that is, the save did not read it;
+    - another split or config would read a path the save writes, or lists a file it deletes
+      (this split's previous Hub-named shards).
+
+    ``body`` is used only for a new card.
     """
     meta, old_body = card_parts(card)
     configs = _configs(meta)
     previous = shard_regex(split)
+    deleted = [p for p in existing if previous.fullmatch(p) and p not in owned]
     kept = [p for p in existing if not previous.fullmatch(p)]
     if configs is None:
         listed: dict[str, list[str]] = {}
@@ -291,23 +421,40 @@ def merge_card(
     )
     if picked is None:
         configs.append(target)
+    current = _entries(target) if target.get("data_files") is not None else []
+    exists = (
+        any(name == split for name, _ in current)
+        or bool(deleted)
+        or any(p in owned for p in existing if previous.fullmatch(p))
+    )
+    if exists and not may_replace:
+        msg = (
+            f"split {split!r} already exists in this repo and the save did not read it; "
+            "save it under a new split name, or read that split to replace it"
+        )
+        raise CardError(msg)
+    touched = [*owned, *deleted]
     for config in configs:
         for name, patterns in _entries(config) if config.get("data_files") is not None else []:
             if config is target and name == split:
                 continue
-            caught = [p for p in owned if _matches(p, patterns)]
+            caught = [p for p in touched if _matches(p, patterns)]
             if caught:
                 msg = (
-                    f"split {name!r} of config {config.get('config_name')!r} would also read "
-                    f"{caught[0]}; this save would change it"
+                    f"split {name!r} of config {config.get('config_name')!r} reads "
+                    f"{caught[0]}, which this save writes or deletes"
                 )
                 raise CardError(msg)
     rebuilt = [
         {"split": name, "path": patterns[0] if len(patterns) == 1 else patterns}
-        for name, patterns in (_entries(target) if target.get("data_files") is not None else [])
+        for name, patterns in current
         if name != split
     ]
     rebuilt.append({"split": split, "path": list(shards)})
     target["data_files"] = rebuilt
     header = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True, width=1000)
-    return f"---\n{header}---\n{old_body if card else body}"
+    name = target.get("config_name")
+    return MergedCard(
+        text=f"---\n{header}---\n{old_body if card else body}",
+        config=name if isinstance(name, str) else "default",
+    )

@@ -953,9 +953,14 @@ never passes through the control plane. It needs the ``[query]`` extra
   refused before anything is fetched.
 - ``output_repo_id``: a private dataset repo (refused when public) and
   ``output_split`` (default ``train``). The output repo may be one of the
-  sources, for a new version of a dataset. Then ``output_split`` must differ
-  from every source split, and the sources from that repo must share one
-  commit.
+  sources, for a new version of a dataset; the sources from that repo must
+  share one commit, and the repo's head must still be that commit when the run
+  starts (checked before any source is read). A save never overwrites a split
+  it did not read: an ``output_split`` that already exists in the output repo
+  (in the card's default config, or as Hub-named shards) is replaced only when
+  the save read that split from that repo, as in "filter ``train``, save it as
+  the new ``train``". A sealed split name is the control plane's to refuse as an
+  output too.
 - ``row_cap``: default 100,000,000. At most one row past it is written, and a
   larger result is refused, never cut.
 - ``max_output_bytes``: default 50 GiB, at most 1 TiB, at least 1 MiB. It
@@ -974,15 +979,19 @@ read. The split label is not taken on trust. At the pinned commit, every
 listed file must exist and must be a ``data_files`` file of that split, and of
 no other split, in the dataset card's chosen config (``config``, else the one
 marked default, else ``default``, else the only one). When the card has no
-``configs``, every file must be named as a Hub shard of that split,
-``<split>-NNNNN-of-NNNNN.parquet``. A protected or sealed repo, or a sealed
+``configs``, every file must be a Hub shard of that split at its full path,
+``data/<split>-NNNNN-of-NNNNN.parquet`` (a ``test/train-...`` file is not
+train). Card patterns are
+matched without backtracking, and a pattern over 1,024 characters or with a
+malformed class is refused. A protected or sealed repo, or a sealed
 split name, is the control plane's to refuse at admission; the runner reads
 exactly the pins it is given.
 
 The run proceeds in this order:
 
-1. It reads the output repo's visibility without creating it, and refuses a
-   public one.
+1. It reads the output repo's visibility and head without creating it,
+   refuses a public one and, when the repo is also a source, one whose head is
+   no longer the pinned commit.
 2. It checks the sources, then downloads exactly their files at their commits
    with the run's Hub credential into the job's working directory.
 3. It opens DuckDB in memory with extension autoinstall and autoload off,
@@ -999,6 +1008,9 @@ The run proceeds in this order:
    ``SELECT``. The result is written with ``COPY`` as zstd Parquet shards of
    about ``SHARD_BYTES`` (512 MiB), renamed to
    ``data/<split>-NNNNN-of-NNNNN.parquet``. A result with no rows is refused.
+   A stop (time or output cap) is checked before each of the worker's
+   statements, and the interrupt is repeated until the worker has stopped, so a
+   stop that lands between two statements still ends the next one.
 5. Only then is the output repo created private when missing.
 6. ONE commit (``HFHubClient.replace_files`` with ``parent_commit``) builds on
    the source's pinned commit when the output repo is a source, else on the
@@ -1014,18 +1026,30 @@ The run proceeds in this order:
    - ``README.md``, with this split's ``data_files`` merged into the existing
      card (``_dataset_card.merge_card``).
 
-   The merge keeps every other key, split, config and the card's body, and
-   lists the new split by its exact file paths. A card with no ``configs`` gets
-   one, listing the repo's other Hub-named shard splits. The merge is refused
-   when another split or config would read a file the save writes, or when the
-   repo holds data-like files a card with no ``configs`` does not describe.
+   The split lands in the card's DEFAULT config: the config marked
+   ``default``, else the one named ``default``, else the only config, else a
+   new ``default`` config. That is the config the Hub's loaders read without a
+   name, and the receipt names it (``config``). The save never writes into
+   another config, even when a source was read through one: a config is part
+   of the dataset's layout, and choosing one other than the default from a
+   source's pin could place the split where no reader expects it. The merge
+   keeps every other key, split, config and the card's body, and lists the new
+   split by its exact file paths. A card with no ``configs`` gets one, listing
+   the repo's other Hub-named shard splits. The merge is refused in these
+   cases:
+   - another split or config would read a file the save writes, or lists a
+     file the save deletes;
+   - the output split already exists and the save did not read it;
+   - the repo holds data-like files a card with no ``configs`` does not
+     describe.
+
    Every other file carries over unchanged.
 
 ``receipt.json`` (``kind`` ``dataset_save``) records the output repo and the
 exact commit (``commit_oid``) and ``rows`` for the split. Its ``dataset_save``
 block holds:
 
-- ``split``, ``held_out`` and ``parent_commit``;
+- ``split``, ``config``, ``held_out`` and ``parent_commit``;
 - ``bytes`` and ``files``;
 - ``columns`` (at most 1,024, with ``columns_total``);
 - ``query_sha256``, ``holdout_sources`` and the source pins.

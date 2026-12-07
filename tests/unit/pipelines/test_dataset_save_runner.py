@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -366,8 +367,6 @@ async def test_a_query_that_is_not_read_only_is_refused_before_anything_is_fetch
             {"sources": [_source("tickets"), _source("held", "org/held")]},
             "must be named as held out",
         ),
-        ({"output_repo_id": "org/tickets"}, "output split must differ"),
-        ({"output_repo_id": "ORG/Tickets"}, "output split must differ"),
         (
             {
                 "output_repo_id": "org/tickets",
@@ -409,7 +408,7 @@ _TWO_SPLITS = (
     ("setup", "source", "reason"),
     [
         # The held-out rule's bypass: a test split's file declared as train, with no card.
-        (None, _source("t", "org/held", split="train"), "not named as shards of split 'train'"),
+        (None, _source("t", "org/held", split="train"), "are not shards of split 'train'"),
         (None, _source("t", files=["data/train-00009-of-00009.parquet"]), "are not in"),
         (_TWO_SPLITS, _source("t", "org/held", split="train"), "not data_files of split 'train'"),
         (
@@ -481,10 +480,7 @@ async def test_a_new_split_of_a_source_repo_keeps_every_other_split(
         "    path: data/train-*.parquet\n---\n\n# Tickets\n\nHand-written notes.\n"
     )
     before["README.md"] = card.encode()
-    # A previous save of the same split, in two shards, which this save replaces.
-    before["data/urgent-00000-of-00002.parquet"] = b"old0"
-    before["data/urgent-00001-of-00002.parquet"] = b"old1"
-    before["saves/urgent/query.sql"] = b"SELECT 1\n"
+    before["saves/other/query.sql"] = b"SELECT 1\n"
     _Hub.add("org/tickets", _SHA, before)
     spec = _spec(
         "SELECT * FROM tickets WHERE lang = 'es'",
@@ -499,8 +495,7 @@ async def test_a_new_split_of_a_source_repo_keeps_every_other_split(
     after = _Hub.head_files("org/tickets")
     for path in ("data/train-00000-of-00002.parquet", "data/train-00001-of-00002.parquet"):
         assert after[path] == before[path]
-    assert "data/urgent-00000-of-00002.parquet" not in after
-    assert "data/urgent-00001-of-00002.parquet" not in after
+    assert after["saves/other/query.sql"] == b"SELECT 1\n"
     assert [r[0] for r in _rows(run, after["data/urgent-00000-of-00001.parquet"])] == [0, 3, 6, 9]
     text = after["README.md"].decode()
     assert text.endswith("\n# Tickets\n\nHand-written notes.\n")
@@ -511,6 +506,53 @@ async def test_a_new_split_of_a_source_repo_keeps_every_other_split(
         {"split": "urgent", "path": ["data/urgent-00000-of-00001.parquet"]},
     ]
     assert after["saves/urgent/query.sql"] == b"SELECT * FROM tickets WHERE lang = 'es'\n"
+    receipt = json.loads((run["job"] / "receipt.json").read_text())
+    assert receipt["dataset_save"]["config"] == "default"
+
+
+async def test_a_split_that_was_read_may_be_saved_as_its_new_version(
+    monkeypatch: pytest.MonkeyPatch, run: dict[str, Any]
+) -> None:
+    before = dict(_Hub.repos["org/tickets"]["history"][_SHA])
+    spec = _spec(
+        "SELECT * FROM tickets WHERE lang = 'en'",
+        sources=[_source("tickets")],
+        output_repo_id="org/tickets",
+        output_split="train",
+    )
+    _launch(monkeypatch, run, spec)
+    assert await ds.main() == 0
+    ((_, (_files, _repo, kw)),) = _called("replace_files")
+    assert kw["parent_commit"] == _SHA
+    files = _Hub.head_files("org/tickets")
+    for old in before:
+        assert old not in files  # the two shards read are replaced by the new version's one
+    assert len(_rows(run, files["data/train-00000-of-00001.parquet"])) == 8
+    card = _card_meta(files["README.md"].decode())
+    assert card["configs"][0]["data_files"] == [
+        {"split": "train", "path": ["data/train-00000-of-00001.parquet"]}
+    ]
+
+
+async def test_an_existing_split_the_save_did_not_read_is_not_overwritten(
+    monkeypatch: pytest.MonkeyPatch, run: dict[str, Any]
+) -> None:
+    before = dict(_Hub.repos["org/tickets"]["history"][_SHA])
+    before["data/test-00000-of-00001.parquet"] = b"a sealed test split"
+    _Hub.add("org/tickets", _SHA, before)
+    spec = _spec(
+        "SELECT * FROM tickets",
+        sources=[_source("tickets")],
+        output_repo_id="org/tickets",
+        output_split="test",
+    )
+    _launch(monkeypatch, run, _spec("SELECT * FROM tickets") | spec)
+    assert await ds.main() == 1
+    assert "did not read it" in _error(run)
+    assert not _called("replace_files")
+    assert (
+        _Hub.head_files("org/tickets")["data/test-00000-of-00001.parquet"] == b"a sealed test split"
+    )
 
 
 async def test_a_moved_head_refuses_the_commit(
@@ -527,7 +569,9 @@ async def test_a_moved_head_refuses_the_commit(
     )
     _launch(monkeypatch, run, spec)
     assert await ds.main() == 1
-    assert "the push failed" in _error(run)
+    assert "has moved past the pinned commit 0123456" in _error(run)
+    # Found before the query: nothing was downloaded or pushed.
+    assert not _called("download", "replace_files")
     assert _Hub.repos["org/tickets"]["head"] == "f" * 40
 
 
@@ -761,6 +805,32 @@ async def test_a_query_past_its_time_limit_is_interrupted_quietly(
     assert phases[0] == "Running the query"
     # The interrupted worker's exception is taken, never reported as unretrieved.
     assert not [r for r in caplog.records if r.name == "asyncio"]
+
+
+async def test_a_stop_between_statements_keeps_the_next_one_from_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    con, _ = _locked(tmp_path)
+    real = ds._single_select  # pyright: ignore[reportPrivateUsage]
+
+    def _slow(con: Any, sql: str) -> None:
+        real(con, sql)
+        time.sleep(0.5)  # the deadline passes here, while no statement is running
+
+    monkeypatch.setattr(ds, "_single_select", _slow)
+    spec = ds.DatasetSaveSpec.model_validate(_spec("SELECT * FROM tickets")).model_copy(
+        update={
+            "timeout_s": 0.1,
+            "sql": "SELECT md5(range::VARCHAR) AS h FROM range(3000000000) ORDER BY h",
+        }
+    )
+    started = time.monotonic()
+    with pytest.raises(RunError, match="time limit"):
+        await ds._execute_query(  # pyright: ignore[reportPrivateUsage]
+            con, spec, tmp_path / "out" / "data", _phase_sink([])
+        )
+    assert time.monotonic() - started < 10
+    assert not (tmp_path / "out" / "data").exists()
 
 
 async def test_writing_past_the_output_cap_is_interrupted(
