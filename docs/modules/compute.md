@@ -816,48 +816,84 @@ destination ``repo_id`` (``owner/name``) and ``repo_type`` (``model`` or
 checked before the first upload and again at the commit; false is an explicit
 choice of a public repo), a one-line ``commit_message`` (at most 200
 characters), an optional ``parent_commit`` (a full commit id) and
-``expected``: the files a control plane checked, at most ``MAX_FILES`` (256),
-each a relative ``path`` (no ``..``, ``.``, empty segment, backslash, control
-character or ``.git`` segment), ``size`` and ``mtime_ns``. The commit holds
-exactly those files; nothing else in the folder is read. The runner never
-creates or deletes a repo, and needs the account's write token.
+``expected``: the files a control plane checked, at most ``MAX_FILES`` (256)
+totalling at most ``MAX_TOTAL_BYTES`` (10 GB decimal), each a relative
+``path``, ``size`` and ``mtime_ns``. The commit holds exactly those files;
+nothing else in the folder is read. The runner never creates or deletes a
+repo, and needs the account's write token.
 
+- **Paths and folder.** A path may not be absolute or hold a ``..``, ``.``,
+  empty segment, backslash or control character, and may not look like a
+  credential (``.env*``, ``.ssh/``, ``.netrc``, ``*.pem``, ``id_*``,
+  ``.git/``). The folder may not be ``/``, the home directory, a system
+  directory (``/usr``, ``/etc``, ``/var`` and the rest) or an ancestor of one,
+  nor lie inside ``/etc``, ``/proc``, ``/sys``, ``/dev`` or ``/boot``.
 - **The folder is checked again first.** Each expected file must resolve to a
-  regular file inside the folder (a symlink whose target leaves it is refused,
-  one inside it is pushed as its target) with the recorded size and
-  modification time. Any difference refuses the push before a byte is sent,
-  naming up to five of the files.
+  regular file with a single link inside the folder (a symlink whose target
+  leaves it, a hard link, a FIFO or a directory is refused; a symlink inside
+  it is pushed as its target) with the recorded size and modification time.
+  Any difference refuses the push before a byte is sent, naming up to five of
+  the files.
 - **What may be pushed.** A file matching ``PICKLE_WEIGHT_PATTERNS`` (formats
-  that can run code when loaded: ``.bin``, ``.pt``, ``.pth``, ``.pkl``,
-  ``.ckpt``, ``.npy`` and the rest; the same list the plugin runner never
-  downloads) is refused in every push, and a ``model`` push must carry at least
-  one ``.safetensors`` file.
+  that can run code when loaded; the list the plugin runner never downloads)
+  is refused in every push, and so is a file whose content is a pickle (a
+  leading ``0x80`` protocol opcode) or a ZIP archive holding a ``.pkl``
+  member, whatever its name. In a ``model`` push safetensors is the only weight
+  format: every other suffix in ``MODEL_WEIGHT_SUFFIXES`` (``.gguf``,
+  ``.onnx``, ``.msgpack`` and the rest) is refused, at least one
+  ``.safetensors`` file is required, and every ``.safetensors`` header must
+  parse (an 8-byte length of at most 100 MB within the file, then a JSON
+  object).
 - **Staged, then one commit.** Each file is staged without a commit
   (``HFHubClient.stage_file``: hashed, and its content uploaded when the Hub
-  stores it in LFS or Xet), then checked again (same inode, size and
+  stores it in LFS or Xet). A file the repo's ``.gitignore`` excludes is
+  refused by name, since the Hub library would otherwise leave it out of the
+  commit silently. A small file the Hub keeps in git is carried inline by the
+  commit; its bytes are read once at staging, checked against the hash and
+  committed from memory, so the commit cannot pick up a later rewrite. Each
+  file is checked again after its own upload (same inode, size and
   modification time), and every file and the destination's visibility are
-  checked once more before ``HFHubClient.commit_staged`` makes the one commit,
-  on ``parent_commit`` when the spec names one (the Hub refuses it when the
-  head moved).
+  checked once more before the commit.
+- **The commit.** The head is read first. With a ``parent_commit``, a head
+  that moved is refused unless it already holds exactly these files (an
+  earlier attempt's commit, which this attempt verifies and reports as
+  already present). Before the request the workdir's ``receipt.json`` records
+  ``outcome`` ``commit_requested`` and a ``phase`` event carries
+  ``commit_requested`` 1. ``HFHubClient.commit_staged`` then makes the commit,
+  on ``parent_commit`` when the spec names one. An answer with no commit id
+  fails the run. Every file is then checked at the answered commit with the
+  Hub's paths info (size, and the LFS SHA-256 or the git object id) before the
+  outcome is recorded, and any difference fails the run.
+- **Outcome.** ``committed``: the ``end`` event's message is
+  ``<repo>@<commit>`` with ``committed`` 1. ``already_present``: the Hub made
+  no commit because the head already held these files (it answers with that
+  head), so the message is ``already present: <repo>@<head>`` with
+  ``committed`` 0, and the receipt's ``commit_sha`` is null. The receipt
+  (``strata.push.receipt/v1``, ``kind`` ``hub_push``) records the outcome,
+  ``committed``, ``commit_sha``, ``present_at``, the parent, the repo and every
+  file's path, size and SHA-256.
 - **Progress.** A ``start`` event (``files``, ``bytes_total``), then per file a
   ``step`` event when its upload starts (``file_state`` 1) and when it is
   staged (``file_state`` 2), each with ``file_index`` (its position in
   ``expected``), ``file_bytes``, ``bytes_pushed`` and ``bytes_total``, the
   path as the message, and ``step`` / ``total_steps`` as files staged of all
   files; a file with no event yet is waiting. ``bytes_pushed`` advances when a
-  file is staged: the Hub library reports no byte count inside a file, and a
-  ticking phase says how long the current file has been going.
-- **Outcome.** The ``end`` event's message is ``<repo>@<commit>``, and
-  ``receipt.json`` (``strata.push.receipt/v1``, ``kind`` ``hub_push``) in the
-  workdir records the repo, the parent, the commit and every file's path, size
-  and SHA-256. A failure before the commit says ``stopped at <pushed> of
-  <total> bytes, nothing was committed`` and carries both counts as metrics; a
-  commit request that fails says the commit was not confirmed.
-- **Stop and resume.** A stop (SIGTERM) lands between operations and commits
-  nothing. Re-running the same spec resumes: content the Hub already holds is
-  not uploaded again. A stop that arrives while the commit request is in flight
-  cannot recall it; the runner waits for the answer and reports the commit
-  (``stop_requested`` in the receipt).
+  file is staged: the Hub library reports no byte count inside a file.
+- **Stop, failure and resume.** A failure or stop (SIGTERM) before the commit
+  request says ``stopped at <pushed> of <total> bytes, nothing was
+  committed`` and leaves no receipt. A stop that arrives while the commit
+  request is in flight cannot recall it: the runner waits for the answer and
+  reports it (``stop_requested`` in the receipt). A request whose answer is
+  lost fails the run with the outcome stated as unknown. Re-running the same
+  spec resumes: content the Hub already holds is not uploaded again, and a
+  commit an earlier attempt made is found and verified.
+- **The control plane's duty.** A job that ends with no ``end`` or ``error``
+  event after ``commit_requested`` (killed by SIGKILL while the request was in
+  flight), or whose receipt still says ``commit_requested``, has an UNKNOWN
+  outcome: a commit may have landed. The control plane must not report it as
+  nothing committed, and must not delete the repo, until it has read the
+  repo's head and compared it with the commit it expected (or re-run the same
+  spec, which does that verification).
 - **Machine.** It needs only the ``storage`` extra, a clean-install matrix leg
   of its own.
 

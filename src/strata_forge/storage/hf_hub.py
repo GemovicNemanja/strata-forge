@@ -22,17 +22,63 @@ full HfApi surface.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-__all__ = ["HFHubClient", "RepoType"]
+__all__ = ["HFHubClient", "RemoteFile", "RepoType", "StagedFile", "git_blob_oid"]
 
 
 type RepoType = Literal["model", "dataset", "space"]
 """HuggingFace Hub repo categories. ``model`` is the default."""
+
+# Paths asked about in one paths-info request.
+_PATHS_INFO_BATCH = 100
+
+
+def git_blob_oid(content: bytes) -> str:
+    """The git object id of a file holding ``content`` (``git hash-object``), as the Hub reports it
+    for a file stored in git rather than LFS."""
+    return hashlib.sha1(b"blob %d\0" % len(content) + content, usedforsecurity=False).hexdigest()
+
+
+def _read_exactly(path: Path, size: int) -> bytes | None:
+    """The file's bytes when it holds exactly ``size`` of them, else ``None``."""
+    with path.open("rb") as handle:
+        content = handle.read(size + 1)
+    return content if len(content) == size else None
+
+
+@dataclass(frozen=True)
+class StagedFile:
+    """A file :meth:`HFHubClient.stage_file` staged for a commit.
+
+    ``upload_mode`` is how the Hub stores it (``lfs`` or ``regular``); ``git_oid`` is the git
+    object id of a ``regular`` file's content (the content the commit carries); ``ignored`` is set
+    when the repo's ``.gitignore`` excludes the path. ``addition`` is the Hub library's operation.
+    """
+
+    path_in_repo: str
+    size: int
+    sha256: str
+    upload_mode: str | None
+    ignored: bool
+    git_oid: str | None
+    addition: Any
+
+
+@dataclass(frozen=True)
+class RemoteFile:
+    """A file in a repo at a revision: its size, git object id and, when in LFS, its SHA-256."""
+
+    path: str
+    size: int
+    blob_id: str | None
+    lfs_sha256: str | None
 
 
 class HFHubClient:
@@ -359,14 +405,19 @@ class HFHubClient:
         repo_id: str,
         *,
         repo_type: RepoType = "model",
-    ) -> Any:
+    ) -> StagedFile:
         """Hash one file and upload its content to ``repo_id`` WITHOUT committing it.
 
-        Returns the staged addition to hand to :meth:`commit_staged`. A large file's content is
-        uploaded now (LFS or Xet, as the Hub chooses), so the commit that follows carries only
-        references; a small file the Hub keeps in git is carried inline by that commit. Content
-        the Hub already holds is not sent again, which is what lets a stopped push be re-run
-        from roughly where it stopped. Nothing is visible in the repo until a commit.
+        Returns what :meth:`commit_staged` commits. The Hub decides how the file is stored: a
+        large one (``lfs``) has its content uploaded now (LFS or Xet), so the commit carries only
+        its hash; a small one (``regular``) is carried inline by the commit, and its bytes are read
+        here ONCE, checked against the hash and kept, so the commit sends exactly the content that
+        was hashed rather than re-reading the file later. Content the Hub already holds is not sent
+        again, which is what lets a stopped push be re-run from roughly where it stopped. Nothing
+        is visible in the repo until a commit.
+
+        ``ignored`` reports that the repo's ``.gitignore`` excludes the path: the Hub library
+        would then leave the file out of the commit without an error.
         """
         hf_mod = self._import_hf()
         api = self._api()
@@ -376,31 +427,60 @@ class HFHubClient:
         await asyncio.to_thread(
             api.preupload_lfs_files, repo_id=repo_id, additions=[addition], repo_type=repo_type
         )
-        return addition
+        info: Any = addition.upload_info
+        size = int(info.size)
+        sha256 = bytes(info.sha256).hex()
+        mode: Any = getattr(addition, "_upload_mode", None)
+        git_oid: str | None = None
+        if mode == "regular":
+            content = await asyncio.to_thread(_read_exactly, Path(local_path), size)
+            if content is None or hashlib.sha256(content).hexdigest() != sha256:
+                msg = f"{path_in_repo} changed after it was hashed"
+                raise ValueError(msg)
+            addition.path_or_fileobj = content
+            git_oid = git_blob_oid(content)
+        return StagedFile(
+            path_in_repo=path_in_repo,
+            size=size,
+            sha256=sha256,
+            upload_mode=mode if isinstance(mode, str) else None,
+            ignored=bool(getattr(addition, "_should_ignore", False)),
+            git_oid=git_oid,
+            addition=addition,
+        )
 
     async def commit_staged(
         self,
-        additions: Sequence[Any],
+        staged: Sequence[StagedFile],
         repo_id: str,
         *,
         repo_type: RepoType = "model",
         commit_message: str,
         parent_commit: str | None = None,
     ) -> str:
-        """Commit additions staged by :meth:`stage_file` in ONE commit.
+        """Commit files staged by :meth:`stage_file` in ONE commit.
 
-        ``parent_commit`` makes the Hub refuse the commit when the branch head is no longer that
-        commit, so nothing another writer pushed in between is built on unseen. Returns the new
+        A file the repo's ``.gitignore`` excludes is refused (``ValueError``) rather than left
+        out. ``parent_commit`` makes the Hub refuse the commit when the branch head is no longer
+        that commit. When every file is already in the repo unchanged, the Hub library makes no
+        commit and answers with the CURRENT head, so a caller that must know whether it committed
+        compares the answer with the head it read first (:meth:`head_commit`). Returns the
         commit's id when the Hub reports one, else the commit URL.
         """
-        if not additions:
+        if not staged:
             msg = "commit_staged needs at least one staged file"
+            raise ValueError(msg)
+        ignored = [f.path_in_repo for f in staged if f.ignored]
+        if ignored:
+            msg = (
+                f"the repo's .gitignore excludes {ignored!r}; they would be left out of the commit"
+            )
             raise ValueError(msg)
         api = self._api()
         kwargs: dict[str, Any] = {
             "repo_id": repo_id,
             "repo_type": repo_type,
-            "operations": list(additions),
+            "operations": [f.addition for f in staged],
             "commit_message": commit_message,
         }
         if parent_commit is not None:
@@ -408,6 +488,53 @@ class HFHubClient:
         result: Any = await asyncio.to_thread(api.create_commit, **kwargs)
         oid: Any = getattr(result, "oid", None)
         return str(oid) if isinstance(oid, str) and oid else str(result)
+
+    async def head_commit(self, repo_id: str, *, repo_type: RepoType = "model") -> str | None:
+        """The commit the repo's default branch points at, or ``None`` when the Hub reports none."""
+        api = self._api()
+        info: Any = await asyncio.to_thread(api.repo_info, repo_id=repo_id, repo_type=repo_type)
+        sha: Any = getattr(info, "sha", None)
+        return sha if isinstance(sha, str) and sha else None
+
+    async def paths_info(
+        self,
+        repo_id: str,
+        paths: Sequence[str],
+        *,
+        repo_type: RepoType = "model",
+        revision: str,
+    ) -> dict[str, RemoteFile]:
+        """The FILES among ``paths`` at ``revision``, by path: size, git oid and LFS hash.
+
+        A path that is missing or is a folder is absent from the answer.
+        """
+        api = self._api()
+        found: dict[str, RemoteFile] = {}
+        names = list(paths)
+        for start in range(0, len(names), _PATHS_INFO_BATCH):
+            batch = names[start : start + _PATHS_INFO_BATCH]
+            entries: Any = await asyncio.to_thread(
+                api.get_paths_info,
+                repo_id=repo_id,
+                paths=batch,
+                repo_type=repo_type,
+                revision=revision,
+            )
+            for entry in list(entries):
+                path: Any = getattr(entry, "path", None)
+                size: Any = getattr(entry, "size", None)
+                blob_id: Any = getattr(entry, "blob_id", None)
+                if not isinstance(path, str) or not isinstance(size, int):
+                    continue  # a folder: no size, no blob
+                lfs: Any = getattr(entry, "lfs", None)
+                lfs_sha: Any = getattr(lfs, "sha256", None) if lfs is not None else None
+                found[path] = RemoteFile(
+                    path=path,
+                    size=size,
+                    blob_id=blob_id if isinstance(blob_id, str) else None,
+                    lfs_sha256=lfs_sha if isinstance(lfs_sha, str) else None,
+                )
+        return found
 
     async def replace_files(
         self,

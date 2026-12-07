@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 import types
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 import pytest
 
 from strata_forge.storage import HFHubClient
+from tests.unit.storage import fake_hub
 
 
 class _FakeApi:
@@ -49,9 +51,6 @@ class _FakeApi:
     def create_branch(self, **kwargs: Any) -> None:
         self.calls.append(("create_branch", kwargs))
 
-    def preupload_lfs_files(self, **kwargs: Any) -> None:
-        self.calls.append(("preupload_lfs_files", kwargs))
-
 
 @pytest.fixture
 def fake_hf(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
@@ -85,6 +84,112 @@ def fake_hf(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     fake.CommitOperationDelete = lambda **kw: ("delete", kw)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
     return state
+
+
+@pytest.fixture
+def hub(monkeypatch: pytest.MonkeyPatch) -> fake_hub.Hub:
+    fake = fake_hub.Hub()
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake.module())
+    return fake
+
+
+class TestStagedCommit:
+    """``stage_file`` + ``commit_staged`` against a fake that models the Hub library's push."""
+
+    async def test_a_large_file_is_uploaded_and_a_small_one_waits_for_the_commit(
+        self, hub: fake_hub.Hub, tmp_path: Path
+    ) -> None:
+        big = tmp_path / "model.safetensors"
+        big.write_bytes(b"w" * 200)
+        small = tmp_path / "config.json"
+        small.write_text("{}")
+        client = HFHubClient(token="hf_x")
+        staged_big = await client.stage_file(big, "model.safetensors", "me/m")
+        staged_small = await client.stage_file(small, "config.json", "me/m")
+        assert (staged_big.upload_mode, staged_small.upload_mode) == ("lfs", "regular")
+        assert hub.sent == [("model.safetensors", 200)]
+        assert staged_big.sha256 == hashlib.sha256(b"w" * 200).hexdigest()
+        assert staged_big.git_oid is None
+        assert staged_small.git_oid == fake_hub.git_hash(b"{}")
+        assert hub.commits == []
+        oid = await client.commit_staged(
+            [staged_big, staged_small], "me/m", commit_message="m", parent_commit=fake_hub.CREATED
+        )
+        assert hub.commits == [oid]
+        assert hub.committed("config.json") == b"{}"
+
+    async def test_a_regular_file_is_committed_from_the_bytes_that_were_hashed(
+        self, hub: fake_hub.Hub, tmp_path: Path
+    ) -> None:
+        small = tmp_path / "config.json"
+        small.write_text('{"a": 1}')
+        client = HFHubClient(token="hf_x")
+        staged = await client.stage_file(small, "config.json", "me/m")
+        small.write_text('{"a": 2}')  # rewritten after staging, before the commit
+        await client.commit_staged([staged], "me/m", commit_message="m")
+        assert hub.committed("config.json") == b'{"a": 1}'
+
+    async def test_a_regular_file_changed_between_hash_and_read_is_refused(
+        self, hub: fake_hub.Hub, tmp_path: Path
+    ) -> None:
+        small = tmp_path / "config.json"
+        small.write_text('{"a": 1}')
+
+        def _rewrite(_addition: Any) -> None:
+            small.write_text('{"a": 2}')
+
+        hub.on_preupload = _rewrite
+        with pytest.raises(ValueError, match="changed after it was hashed"):
+            await HFHubClient(token="hf_x").stage_file(small, "config.json", "me/m")
+
+    async def test_an_ignored_file_is_reported_and_refused_at_the_commit(
+        self, hub: fake_hub.Hub, tmp_path: Path
+    ) -> None:
+        hub.gitignore = ["*.json"]
+        small = tmp_path / "config.json"
+        small.write_text("{}")
+        client = HFHubClient(token="hf_x")
+        staged = await client.stage_file(small, "config.json", "me/m")
+        assert staged.ignored
+        with pytest.raises(ValueError, match="gitignore"):
+            await client.commit_staged([staged], "me/m", commit_message="m")
+        assert hub.commits == []
+
+    async def test_an_unchanged_push_makes_no_commit_and_answers_the_head(
+        self, hub: fake_hub.Hub, tmp_path: Path
+    ) -> None:
+        small = tmp_path / "config.json"
+        small.write_text("{}")
+        client = HFHubClient(token="hf_x")
+        first = await client.commit_staged(
+            [await client.stage_file(small, "config.json", "me/m")], "me/m", commit_message="m"
+        )
+        again = await client.commit_staged(
+            [await client.stage_file(small, "config.json", "me/m")], "me/m", commit_message="m"
+        )
+        assert again == first == await client.head_commit("me/m")
+        assert hub.commits == [first]
+
+    async def test_paths_info_reports_size_git_oid_and_lfs_hash(
+        self, hub: fake_hub.Hub, tmp_path: Path
+    ) -> None:
+        big = tmp_path / "model.safetensors"
+        big.write_bytes(b"w" * 200)
+        client = HFHubClient(token="hf_x")
+        oid = await client.commit_staged(
+            [await client.stage_file(big, "model.safetensors", "me/m")], "me/m", commit_message="m"
+        )
+        info = await client.paths_info(
+            "me/m", [".gitattributes", "model.safetensors", "absent"], revision=oid
+        )
+        assert set(info) == {".gitattributes", "model.safetensors"}
+        assert info["model.safetensors"].lfs_sha256 == hashlib.sha256(b"w" * 200).hexdigest()
+        assert info[".gitattributes"].lfs_sha256 is None
+        assert info[".gitattributes"].blob_id == fake_hub.git_hash(b"*.safetensors filter=lfs\n")
+
+    async def test_commit_staged_refuses_an_empty_commit(self, hub: fake_hub.Hub) -> None:
+        with pytest.raises(ValueError, match="at least one"):
+            await HFHubClient(token="hf_x").commit_staged([], "me/m", commit_message="m")
 
 
 # ---------------------------------------------------------------------------
@@ -199,47 +304,6 @@ class TestRepoLifecycle:
             _commit_info,
         )
         assert await client.upload_files({"a.json": "/a.json"}, "me/out") == "f" * 40
-
-    async def test_stage_file_uploads_without_a_commit(self, fake_hf: dict[str, Any]) -> None:
-        client = HFHubClient()
-        staged = await client.stage_file(
-            Path("/m/model.safetensors"), "model.safetensors", "me/m", repo_type="model"
-        )
-        assert staged == (
-            "add",
-            {"path_in_repo": "model.safetensors", "path_or_fileobj": "/m/model.safetensors"},
-        )
-        ((name, kwargs),) = fake_hf["last_api"].calls
-        assert name == "preupload_lfs_files"
-        assert kwargs == {"repo_id": "me/m", "additions": [staged], "repo_type": "model"}
-
-    async def test_commit_staged_is_one_commit_on_the_named_parent(
-        self, fake_hf: dict[str, Any]
-    ) -> None:
-        client = HFHubClient()
-        staged = [("add", {"path_in_repo": "a"}), ("add", {"path_in_repo": "b"})]
-        await client.commit_staged(
-            staged, "me/m", repo_type="model", commit_message="import", parent_commit="a" * 40
-        )
-        ((name, kwargs),) = fake_hf["last_api"].calls
-        assert name == "create_commit"
-        assert kwargs == {
-            "repo_id": "me/m",
-            "repo_type": "model",
-            "operations": staged,
-            "commit_message": "import",
-            "parent_commit": "a" * 40,
-        }
-
-    async def test_commit_staged_without_a_parent_sends_none(self, fake_hf: dict[str, Any]) -> None:
-        client = HFHubClient()
-        await client.commit_staged([("add", {})], "me/d", repo_type="dataset", commit_message="m")
-        ((_, kwargs),) = fake_hf["last_api"].calls
-        assert "parent_commit" not in kwargs
-
-    async def test_commit_staged_refuses_an_empty_commit(self, fake_hf: dict[str, Any]) -> None:
-        with pytest.raises(ValueError, match="at least one"):
-            await HFHubClient().commit_staged([], "me/m", commit_message="m")
 
     async def test_replace_files_deletes_what_the_new_content_replaces_in_the_same_commit(
         self, fake_hf: dict[str, Any], monkeypatch: pytest.MonkeyPatch

@@ -1691,17 +1691,22 @@ def check_recipe() -> None:
 
 
 def check_hub_push() -> None:
-    """The installed Hub library stages and commits as the push runner calls it.
+    """The installed Hub library stages and commits as the push runner relies on.
 
-    The runner tests fake ``huggingface_hub``; this builds a real ``CommitOperationAdd`` from a
-    checked folder (the hash the receipt records) and holds the two calls the runner makes,
-    ``preupload_lfs_files`` and ``create_commit``, to the keywords it passes.
+    The runner tests fake ``huggingface_hub`` (``tests/unit/storage/fake_hub.py``); this holds
+    the real library to what that fake models: a ``CommitOperationAdd`` hashes its file when it is
+    made and carries the private state the Hub sets on it (``_upload_mode``, ``_should_ignore``,
+    ``_remote_oid``) and ``b64content``, which a regular file's commit reads; the four calls the
+    client makes take the keywords it passes; and the client's git object id is the library's.
     """
     from huggingface_hub import CommitOperationAdd, HfApi
+    from huggingface_hub.utils.sha import git_hash
 
     from strata_forge.pipelines import hub_push_runner
+    from strata_forge.storage.hf_hub import git_blob_oid
 
-    content = b"\x00" * 64
+    header = b'{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}'
+    content = len(header).to_bytes(8, "little") + header + b"\x00" * 4
     with tempfile.TemporaryDirectory() as tmp:
         weights = Path(tmp) / "model.safetensors"
         weights.write_bytes(content)
@@ -1712,20 +1717,32 @@ def check_hub_push() -> None:
                 "repo_id": "me/smoke",
                 "repo_type": "model",
                 "expected": [
-                    {"path": "model.safetensors", "size": 64, "mtime_ns": info.st_mtime_ns}
+                    {
+                        "path": "model.safetensors",
+                        "size": len(content),
+                        "mtime_ns": info.st_mtime_ns,
+                    }
                 ],
                 "commit_message": "smoke",
             }
         )
         (local,) = hub_push_runner._check_folder(spec)  # pyright: ignore[reportPrivateUsage]
-        addition = CommitOperationAdd(path_in_repo=local.path, path_or_fileobj=local.real)
-        digest = hub_push_runner._sha256(addition)  # pyright: ignore[reportPrivateUsage]
-        if digest != hashlib.sha256(content).hexdigest():
-            msg = f"a staged file hashed as {digest}"
+        addition: Any = CommitOperationAdd(path_in_repo=local.path, path_or_fileobj=local.real)
+        if bytes(addition.upload_info.sha256).hex() != hashlib.sha256(content).hexdigest():
+            msg = "a staged file hashed differently from its content"
             raise SmokeError(msg)
+        for attribute in ("_upload_mode", "_should_ignore", "_remote_oid", "b64content"):
+            if not hasattr(addition, attribute):
+                msg = f"CommitOperationAdd has no {attribute}"
+                raise SmokeError(msg)
+    if git_blob_oid(content) != git_hash(content):
+        msg = "the client's git object id differs from the library's"
+        raise SmokeError(msg)
     calls = {
         "preupload_lfs_files": {"repo_id", "additions", "repo_type"},
         "create_commit": {"repo_id", "repo_type", "operations", "commit_message", "parent_commit"},
+        "repo_info": {"repo_id", "repo_type"},
+        "get_paths_info": {"repo_id", "paths", "repo_type", "revision"},
     }
     for name, keywords in calls.items():
         missing = keywords - set(inspect.signature(getattr(HfApi, name)).parameters)

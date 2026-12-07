@@ -83,7 +83,10 @@ a shape we can't make sense of), or :class:`NotImplementedError`
   hf_hub 92 %).
 - Both clients are unit-tested against ``sys.modules``-injected
   fakes (``_FakeFilesystem``, ``_FakeApi``) — no real fsspec or
-  hf_hub imports in the test suite.
+  hf_hub imports in the test suite. ``tests/unit/storage/fake_hub.py``
+  models what the Hub library does on a push (upload modes,
+  ``.gitignore``, dedupe, the no-op commit, paths info) for the
+  staged-commit and push-runner tests.
 
 ## Gotchas
 
