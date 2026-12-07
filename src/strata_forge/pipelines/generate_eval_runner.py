@@ -16,8 +16,10 @@ gold split. Each system's outputs come from one of two sources:
 
 The run has two passes:
 
-1. **Generate.** The generated systems run one at a time, in the order listed, each with nothing
-   else loaded on the machine. Each one's results file and manifest are kept on the machine, and
+1. **Generate.** The generated systems run one at a time, in the order listed. Before another
+   model loads, the run waits for the accelerator memory the last one held to come back. Each
+   system's results file and manifest are kept on the machine (its model server's logs are set
+   aside, so every server, the judge's included, reads only its own), and
    then all of them are pushed in ONE commit to the run's private output repo, at
    ``outputs/<system>/results.parquet`` and ``outputs/<system>/manifest.json``. A row whose
    generation failed stays in the file with its error, so the scorer sees it.
@@ -26,8 +28,9 @@ The run has two passes:
    or :class:`~strata_forge.pipelines.grade_runner.GradeSettings`); the evaluation runner or the
    grader then runs unchanged on them. It downloads the generated files at their pinned commit
    exactly as it downloads a file a user supplied, and pushes its report to the same repo in a
-   second commit, which the run's ``end`` event names (``<repo>@<commit>``). At that commit the
-   repo holds the report and the outputs it scored.
+   second commit, which the run's ``end`` event names (``<repo>@<commit>``). The report names
+   the commit it read each generated file at; a reader takes the outputs from there, never from
+   the report's own commit, which a push to the same repo in between could have changed.
 
 Nothing about scoring changes: the reports are ``strata.eval.report/v1`` and
 ``strata.eval.grades/v1`` as those runners write them, every gold row is scored, and a case a
@@ -68,6 +71,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
+from strata_forge.compute.backends.local import SERVE_STDERR_LOG, SERVE_STDOUT_LOG
 from strata_forge.pipelines import eval_runner, grade_runner, inference_runner
 from strata_forge.pipelines._common import (
     COMMIT_SHA_RE,
@@ -100,6 +104,7 @@ from strata_forge.pipelines.inference_runner import (
 )
 from strata_forge.prompts.compiled import PromptBuildError
 from strata_forge.storage import HFHubClient
+from strata_forge.training.hardware import sample_gpu
 from strata_forge.training.progress import RUN_STAGES, JsonlProgressWriter, ProgressEvent
 
 if TYPE_CHECKING:
@@ -117,6 +122,7 @@ __all__ = [
     "GraderScoring",
     "LabelScoring",
     "LabelSystem",
+    "ModelLoad",
     "SystemGeneration",
     "load_spec",
     "main",
@@ -150,6 +156,17 @@ _SCORED_OVERFLOW_COLUMN = "overflow"
 #: names each row by the gold id column, which the run sets.
 _LABEL_RESERVED = frozenset({"id_column", "row_limit"})
 _GRADER_RESERVED = frozenset({"n", "row_limit"})
+#: The column prefix a scoring engine writes each label's logit under.
+_SCORED_LOGIT_PREFIX = "logit_"
+#: After a model is released, how long the run waits for the accelerator memory it held to come
+#: back before it starts the next one, and how often it looks.
+_RELEASE_TIMEOUT_S = 180.0
+_RELEASE_POLL_S = 2.0
+#: Memory above the level measured before the first model that still counts as released (MB): a
+#: driver's own context and what an allocator keeps.
+_RELEASE_SLACK_MB = 1024.0
+#: Where each model server's logs are set aside, under the run's staging directory.
+_LOGS_DIR = "logs"
 
 
 def outputs_path(system: str, filename: str = _RESULTS_FILENAME) -> str:
@@ -351,6 +368,10 @@ class GenerateEvalSpec(BaseModel):
         # The scorer's own model, over the completed settings: the generated files stand at a
         # placeholder commit for this check only.
         scoring = self.scoring_spec(_UNPUSHED)
+        if isinstance(scoring, EvalSpec):
+            for system in cast("LabelScoring", self.evaluation).systems:
+                if system.generate is not None:
+                    _check_generated_labels(system.generate, scoring.evaluation)
         if isinstance(scoring, GradeSpec) and any(
             criterion.gold_column for criterion in scoring.grading.rubric.criteria
         ):
@@ -490,15 +511,98 @@ class GenerateEvalSpec(BaseModel):
         )
 
 
-def models_in_order(spec: GenerateEvalSpec) -> tuple[tuple[str, str], ...]:
-    """Every model the run loads, as ``(model_id, commit)``, in the order it loads them: each
-    generated system's, then the judge's for a graded run. The run loads one at a time and
-    releases it before the next, so a memory estimate is the largest of them, never their sum."""
-    models = [(g.model_id, g.model_revision) for g in spec.generations]
+class ModelLoad(BaseModel):
+    """One model the run loads: what a memory estimate needs to know about it."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", protected_namespaces=())
+
+    #: ``generate`` for a generated system's model (``system`` names it), ``judge`` for the grader's.
+    role: Literal["generate", "judge"]
+    system: str | None
+    model_id: str
+    commit: str
+    engine: Literal["vllm_chat", "hf_classify", "hf_label_logits"]
+    #: The precision requested (``None`` leaves it to the model server) and the GPUs it spans.
+    dtype: str | None
+    tensor_parallel_size: int
+
+
+def models_in_order(spec: GenerateEvalSpec) -> tuple[ModelLoad, ...]:
+    """Every model the run loads, in the order it loads them: each generated system's, then the
+    judge's for a graded run. The run releases each model, and waits for the accelerator memory it
+    held to come back, before it loads the next, so a memory estimate is the largest of them,
+    never their sum."""
+    models = [
+        ModelLoad(
+            role="generate",
+            system=g.name,
+            model_id=g.model_id,
+            commit=g.model_revision,
+            engine=g.hyperparams.engine,
+            dtype=g.hyperparams.dtype,
+            tensor_parallel_size=g.hyperparams.tensor_parallel_size,
+        )
+        for g in spec.generations
+    ]
     if spec.grading is not None:
-        scoring = cast("GradeSpec", spec.scoring_spec(_UNPUSHED))
-        models.append((scoring.grading.judge_model_id, scoring.grading.judge_revision))
+        grading = cast("GradeSpec", spec.scoring_spec(_UNPUSHED)).grading
+        judge = grade_runner.judge_hyperparams(grading)
+        models.append(
+            ModelLoad(
+                role="judge",
+                system=None,
+                model_id=grading.judge_model_id,
+                commit=grading.judge_revision,
+                engine=judge.engine,
+                dtype=judge.dtype,
+                tensor_parallel_size=judge.tensor_parallel_size,
+            )
+        )
     return tuple(models)
+
+
+def _model_labels(generation: SystemGeneration) -> list[str] | None:
+    """The labels a scoring engine names its predictions and logit columns by, in class order;
+    ``None`` when only the checkpoint knows them (a trained verifier scored without an alias)."""
+    hp = generation.hyperparams
+    if hp.engine == "hf_label_logits":
+        return [entry.label for entry in hp.label_tokens or []]
+    if hp.label_alias is None:
+        return None
+    return [label for label in hp.label_alias.values() if label is not None]
+
+
+def _check_generated_labels(generation: GeneratedPredictions, settings: EvalSettings) -> None:
+    """Refuse, before any GPU time, a generated system whose predictions could never be read: a
+    label outside the declared ones (after ``label_aliases``) is an invalid prediction on every
+    row, and a calibrated read needs a logit column for every declared label."""
+    labels = _model_labels(generation)
+    if labels is None:
+        return
+    declared = set(settings.labels)
+    undeclared = sorted({generation.label_aliases.get(label, label) for label in labels} - declared)
+    if undeclared:
+        msg = (
+            f"system {generation.name!r} predicts labels the evaluation does not declare "
+            f"(after label_aliases): {undeclared}"
+        )
+        raise ValueError(msg)
+    calibration = settings.calibration
+    if calibration is None:
+        return
+    if calibration.logit_prefix != _SCORED_LOGIT_PREFIX:
+        msg = (
+            f"system {generation.name!r}: a scoring engine writes its logits as "
+            f"{_SCORED_LOGIT_PREFIX}<label>, not {calibration.logit_prefix}<label>"
+        )
+        raise ValueError(msg)
+    missing = sorted(declared - set(labels))
+    if missing:
+        msg = (
+            f"system {generation.name!r} writes no logit column for the declared label(s) "
+            f"{missing}, which a calibrated read needs"
+        )
+        raise ValueError(msg)
 
 
 def load_spec(*, writer: JsonlProgressWriter | None = None) -> GenerateEvalSpec:
@@ -684,16 +788,63 @@ def _keep(results: Path, staging: Path, name: str) -> dict[str, Path]:
     the output repo lays them out, before the next system's run can write over its directory."""
     target = staging / OUTPUTS_DIR / name
     target.mkdir(parents=True, exist_ok=True)
-    kept = {
+    return {
         outputs_path(name): Path(shutil.copy2(results, target / _RESULTS_FILENAME)),
         outputs_path(name, MANIFEST_FILENAME): Path(
             shutil.copy2(results.parent / MANIFEST_FILENAME, target / MANIFEST_FILENAME)
         ),
     }
-    # The generation's own receipt and failed-row record describe its rows, not this run.
-    (Path.cwd() / RECEIPT_FILENAME).unlink(missing_ok=True)
-    (Path.cwd() / FAILED_ROWS_FILENAME).unlink(missing_ok=True)
-    return kept
+
+
+def _set_aside(staging: Path, name: str) -> None:
+    """Clear the working directory of what one generation left in it, whether it succeeded or not.
+
+    Its receipt and failed-row record describe its rows, not this run, and a control plane reads
+    the working directory's as the run's own. Its model server's logs are moved to
+    ``logs/<system>/`` under the staging directory: every model server appends to the same two
+    files in the working directory, and a run reads the dtype it served from the first such line
+    there, so the next server (the judge's included) must start with logs of its own.
+    """
+    workdir = Path.cwd()
+    (workdir / RECEIPT_FILENAME).unlink(missing_ok=True)
+    (workdir / FAILED_ROWS_FILENAME).unlink(missing_ok=True)
+    logs = staging / _LOGS_DIR / name
+    for log in (SERVE_STDOUT_LOG, SERVE_STDERR_LOG):
+        source = workdir / log
+        if source.exists():
+            logs.mkdir(parents=True, exist_ok=True)
+            shutil.move(source, logs / log)
+
+
+def _memory_in_use() -> float | None:
+    """The accelerator memory in use on the machine (MB), or ``None`` when it cannot be read."""
+    return sample_gpu().get("gpu_mem_used_mb")
+
+
+async def _wait_for_release(before: float | None, system: str) -> None:
+    """Wait until the memory ``system``'s model held has come back, before the next model loads.
+
+    A model server's processes are signalled and reaped when its run ends, but the driver frees
+    their memory on its own time; a server started before then sees too little and fails, or
+    sizes its cache to what is left. ``before`` is the memory in use before the first model
+    loaded; no reading means there is nothing to wait on.
+    """
+    if before is None:
+        return
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _RELEASE_TIMEOUT_S
+    while True:
+        used = await asyncio.to_thread(_memory_in_use)
+        if used is None or used <= before + _RELEASE_SLACK_MB:
+            return
+        if loop.time() >= deadline:
+            msg = (
+                f"the accelerator memory {system}'s model held was not released within "
+                f"{_RELEASE_TIMEOUT_S:.0f} s ({used:.0f} MB in use, {before:.0f} MB before the "
+                "first model loaded), so the next model was not started"
+            )
+            raise RunError(msg)
+        await asyncio.sleep(_RELEASE_POLL_S)
 
 
 async def _push_outputs(spec: GenerateEvalSpec, files: dict[str, Path], hf_token: str) -> str:
@@ -740,16 +891,24 @@ async def _execute(
             )
 
     staging = results_dir(spec.run_id, name=_STAGING_DIR_NAME)
+    before = await asyncio.to_thread(_memory_in_use)
     files: dict[str, Path] = {}
-    for generation in generations:
+    for index, generation in enumerate(generations):
         progress.next_system()
-        results = Path(
-            await inference_runner._execute(  # pyright: ignore[reportPrivateUsage]
-                spec.generation_spec(generation), secrets, progress
+        try:
+            results = Path(
+                await inference_runner._execute(  # pyright: ignore[reportPrivateUsage]
+                    spec.generation_spec(generation), secrets, progress
+                )
             )
-        )
+        finally:
+            await asyncio.to_thread(_set_aside, staging, generation.name)
         files.update(await asyncio.to_thread(_keep, results, staging, generation.name))
         await asyncio.to_thread(_release_accelerator_memory)
+        if index + 1 < len(generations) or spec.grading is not None:
+            # Another model loads next: this system's, or the judge's.
+            async with ticking_phase(phase, "Waiting for GPU memory to be released", stage="run"):
+                await _wait_for_release(before, generation.name)
     async with ticking_phase(phase, "Uploading the generated outputs to the Hub", stage="run"):
         commit = await _push_outputs(spec, files, hf_token)
 

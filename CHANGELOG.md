@@ -63,8 +63,13 @@ to `dev`; cutting a release renames that heading to the version and its date (se
   commit. Spec validation builds each generation's `RunSpec` and the completed `EvalSettings` /
   `GradeSettings` with those models themselves. Progress is one stream tagged with
   `pipeline_pass` (1 generate, 2 score), one `start` counted over every generated system, and the
-  scorer's `end` unchanged. `models_in_order` lists the models the run loads, one at a time, for a
-  memory estimate. The existing runners, their specs and their reports are unchanged.
+  scorer's `end` unchanged. Each generation's receipt and failed-row record are cleared and its
+  model server's logs set aside whether it succeeds or fails, so the judge records its own served
+  dtype; before the next model loads the run waits for the last one's GPU memory to come back. A
+  generated gold-label system's labels and logit columns are checked against the declared labels
+  at spec load. `models_in_order` lists each model the run loads (role, commit, engine, dtype,
+  tensor-parallel size), one at a time, for a memory estimate. The existing runners, their specs
+  and their reports are unchanged.
 
 ## [0.9.0] - 2026-11-19
 

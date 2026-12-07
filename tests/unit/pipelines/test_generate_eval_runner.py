@@ -16,6 +16,7 @@ import json
 import shutil
 import sys
 import types
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import pyarrow as pa
@@ -24,15 +25,15 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from strata_forge.metrics.classification import classification_report
+from strata_forge.pipelines import _scoring, inference_runner
 from strata_forge.pipelines import eval_runner as er
 from strata_forge.pipelines import generate_eval_runner as ge
 from strata_forge.pipelines import grade_runner as gr
-from strata_forge.pipelines import inference_runner
 from strata_forge.pipelines._common import LEGACY_TOKEN_ENV, RunError, RunSecrets
 from strata_forge.training.progress import RUN_STAGES, JsonlProgressWriter, ProgressEvent
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterator
 
 SHA_GOLD = "a" * 40
 SHA_CAND = "b" * 40
@@ -71,6 +72,25 @@ class _Split:
 
     def to_dict(self) -> dict[str, list[Any]]:
         return self._columns
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        names = list(self._columns)
+        for i in range(len(self)):
+            yield {name: self._columns[name][i] for name in names}
+
+
+class _Table:
+    """``datasets.Dataset`` as the batch runner writes its results: rows to one parquet file."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = rows
+
+    @classmethod
+    def from_list(cls, rows: list[dict[str, Any]]) -> _Table:
+        return cls(rows)
+
+    def to_parquet(self, path: str) -> None:
+        pq.write_table(pa.Table.from_pylist(self._rows), path)
 
 
 class _Hub:
@@ -140,6 +160,63 @@ def _judge_reply(text: str) -> str:
     )
 
 
+class _Scorer:
+    """The scoring engine below the batch runner's real scoring path: it measures, scores and
+    describes rows as the classifier does, from the scripted labels."""
+
+    max_length = 64
+
+    def __init__(self, model: str, *, too_long: bool) -> None:
+        self._model = model
+        self._too_long = too_long
+
+    def lengths(self, inputs: Any) -> list[int | None]:
+        n = len(inputs.texts)
+        return [1000 if self._too_long or i == 3 else 12 for i in range(n)]
+
+    def score(self, inputs: Any, batch: Any) -> list[list[float]]:
+        del inputs
+        return [
+            [2.0 if label == _label_for(self._model, i) else 0.0 for label in LABELS] for i in batch
+        ]
+
+    def result_rows(self, lengths: Any, values: Any, inputs: Any) -> list[dict[str, Any]]:
+        return _scoring.result_rows(lengths, values, LABELS, inputs)
+
+    def manifest(
+        self,
+        spec: inference_runner.RunSpec,
+        rows: Any,
+        *,
+        model_commit: str | None,
+        dataset_commit: str | None,
+        batches: Any,
+    ) -> dict[str, Any]:
+        del rows, batches
+        return {
+            "schema": "strata.run.manifest/v1",
+            "kind": "scoring",
+            "model": {"id": spec.model_id, "commit": model_commit},
+            "dataset": {
+                "id": spec.dataset_id,
+                "config": spec.dataset_config,
+                "split": spec.split,
+                "requested_revision": spec.dataset_commit_sha,
+                "commit": dataset_commit,
+            },
+        }
+
+
+def _serve(model: str, dtypes: dict[str, str]) -> str | None:
+    """What a chat run's model server leaves in the working directory: its start-up line, appended
+    to the log every server shares there (as the local backend tees it), and the dtype the run
+    then reads back from that log with the batch runner's own reader."""
+    with (Path.cwd() / "serve.stdout.log").open("a") as log:
+        log.write(f"INFO config: model={model} dtype=torch.{dtypes.get(model, 'bfloat16')}\n")
+    (Path.cwd() / "serve.stderr.log").open("a").close()
+    return inference_runner._served_dtype(Path.cwd())  # pyright: ignore[reportPrivateUsage]
+
+
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
     monkeypatch.delenv("FORGE_SECRETS_FILE", raising=False)
@@ -152,14 +229,34 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
         "judge": [],
         "order": [],
         "failing": set(),
+        "too_long": False,
+        "dtypes": {},
+        "served": {},
     }
     fake = types.ModuleType("datasets")
     fake.load_dataset = lambda *a, **k: _Split(state["gold"])  # type: ignore[attr-defined]
+    fake.Dataset = _Table  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "datasets", fake)
     _Hub.named, _Hub.calls, _Hub.commits, _Hub.report_commit = {}, [], [], True
     _Hub.root = tmp_path / "hub"
     for module in (ge, er, gr):
         monkeypatch.setattr(module, "HFHubClient", _Hub)
+    # No accelerator to read: nothing to wait for between models unless a test says otherwise.
+    monkeypatch.setattr(ge, "_memory_in_use", lambda: None)
+
+    real_execute = inference_runner._execute  # pyright: ignore[reportPrivateUsage]
+
+    async def _fetch_model(spec: inference_runner.RunSpec, *_: Any) -> Path:
+        snapshot = tmp_path / "models" / spec.model_id.replace("/", "__")
+        snapshot.mkdir(parents=True, exist_ok=True)
+        return snapshot
+
+    def _load_scorer(snapshot: Path, hp: Any) -> _Scorer:
+        del hp
+        return _Scorer(snapshot.name.replace("__", "/"), too_long=state["too_long"])
+
+    monkeypatch.setattr(inference_runner, "_fetch_model", _fetch_model)
+    monkeypatch.setattr(inference_runner, "_load_scorer", _load_scorer)
 
     async def _engine(
         spec: inference_runner.RunSpec,
@@ -173,48 +270,35 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
             return _judge(spec, writer, rows)
         state["order"].append(("generate", spec.model_id))
         state["generated"].append(spec)
+        if spec.hyperparams.engine != "vllm_chat":
+            # The batch runner's real scoring path, with only the model download and the engine
+            # replaced: its rows, results, manifest, receipt and failures are its own.
+            return await real_execute(spec, secrets, writer)
         return _generate(spec, writer)
 
     def _generate(spec: inference_runner.RunSpec, writer: JsonlProgressWriter | None) -> str:
         gold = state["gold"]
         n = len(gold["item_id"])
-        scoring = spec.hyperparams.engine != "vllm_chat"
-        out: dict[str, list[Any]] = {"custom_id": []}
+        out: dict[str, list[Any]] = {"custom_id": [], "output": [], "error": []}
         assert writer is not None
         writer.emit(ProgressEvent(kind="phase", stage="load_model", message="Loading the model"))
         writer.emit(ProgressEvent(kind="start", stage="run", total_steps=n))
-        if scoring:
-            column = spec.hyperparams.id_column
-            assert column is not None
-            out |= {"item_id": [], "input_tokens": [], "overflow": [], "pred": []}
-            out |= {f"logit_{label}": [] for label in LABELS}
-            for i in range(n):
-                over = i == 3
-                pred = None if over else _label_for(spec.model_id, i)
-                out["custom_id"].append(f"row-{i}")
-                out["item_id"].append(str(gold[column][i]))
-                out["input_tokens"].append(None if over else 12)
-                out["overflow"].append(over)
-                out["pred"].append(pred)
-                for label in LABELS:
-                    out[f"logit_{label}"].append(None if over else (2.0 if label == pred else 0.0))
-            tally = {"succeeded": float(n - 1), "failed": 0.0, "overflow": 1.0}
-        else:
-            out |= {"output": [], "error": []}
-            rendered = []
-            for i in range(n):
-                row = {column: values[i] for column, values in gold.items()}
-                rendered.append(
-                    inference_runner.render_template(spec.template, row, spec.column_mapping)
-                )
-                custom = str(gold[spec.id_column][i]) if spec.id_column else f"row-{i}"
-                failed = (spec.model_id, i) in state["failing"]
-                out["custom_id"].append(custom)
-                out["output"].append(None if failed else _answer(spec.model_id, i))
-                out["error"].append("generation timed out" if failed else None)
-            state.setdefault("rendered", {})[spec.model_id] = rendered
-            bad = sum(1 for e in out["error"] if e is not None)
-            tally = {"succeeded": float(n - bad), "failed": float(bad)}
+        served = _serve(spec.model_id, state["dtypes"])
+        state["served"][spec.model_id] = served
+        rendered = []
+        for i in range(n):
+            row = {column: values[i] for column, values in gold.items()}
+            rendered.append(
+                inference_runner.render_template(spec.template, row, spec.column_mapping)
+            )
+            custom = str(gold[spec.id_column][i]) if spec.id_column else f"row-{i}"
+            failed = (spec.model_id, i) in state["failing"]
+            out["custom_id"].append(custom)
+            out["output"].append(None if failed else _answer(spec.model_id, i))
+            out["error"].append("generation timed out" if failed else None)
+        state.setdefault("rendered", {})[spec.model_id] = rendered
+        bad = sum(1 for e in out["error"] if e is not None)
+        tally = {"succeeded": float(n - bad), "failed": float(bad)}
         writer.emit(ProgressEvent(kind="step", stage="run", step=n // 2, total_steps=n))
         writer.emit(ProgressEvent(kind="step", stage="run", step=n, total_steps=n, metrics=tally))
         writer.emit(ProgressEvent(kind="phase", stage="push", message="Writing results"))
@@ -224,7 +308,7 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
         directory.mkdir(parents=True, exist_ok=True)
         pq.write_table(pa.Table.from_pydict(out), str(directory / "results.parquet"))
         manifest = {
-            "kind": "scoring" if scoring else "inference",
+            "kind": "inference",
             "model": {"id": spec.model_id, "commit": spec.model_revision},
             "dataset": {
                 "id": spec.dataset_id,
@@ -233,11 +317,12 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
                 "requested_revision": spec.dataset_commit_sha,
                 "commit": spec.dataset_commit_sha,
             },
+            "serving": {"dtype": {"served": served}},
         }
         (directory / "manifest.json").write_text(json.dumps(manifest))
-        # What a real generation leaves in the working directory, about its own rows.
-        (state["tmp"] / "receipt.json").write_text('{"kind": "chat"}')
-        (state["tmp"] / "failed_rows.json").write_text("{}")
+        # What a real chat run leaves in the working directory, about its own rows.
+        (Path.cwd() / "receipt.json").write_text('{"kind": "chat"}')
+        (Path.cwd() / "failed_rows.json").write_text("{}")
         writer.emit(
             ProgressEvent(
                 kind="end",
@@ -248,6 +333,9 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
                 message=str(directory / "results.parquet"),
             )
         )
+        if not n - bad:
+            msg = "the run produced no usable output"
+            raise RunError(msg)
         return str(directory / "results.parquet")
 
     def _judge(
@@ -259,6 +347,7 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
         state["judge"].append({"spec": spec, "rows": rows})
         assert writer is not None
         writer.emit(ProgressEvent(kind="start", stage="run", total_steps=len(rows)))
+        served = _serve(spec.model_id, state["dtypes"])
         out: dict[str, list[Any]] = {
             "custom_id": [],
             "output": [],
@@ -279,7 +368,13 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
         directory.mkdir(exist_ok=True)
         pq.write_table(pa.Table.from_pydict(out), str(directory / "results.parquet"))
         (directory / "manifest.json").write_text(
-            json.dumps({"model": {"commit": SHA_JUDGE}, "serving": {}, "counts": {}})
+            json.dumps(
+                {
+                    "model": {"commit": SHA_JUDGE},
+                    "serving": {"dtype": {"served": served}},
+                    "counts": {},
+                }
+            )
         )
         return str(directory / "results.parquet")
 
@@ -583,10 +678,12 @@ def test_two_generated_systems_run_one_after_another_and_both_are_kept(
         for e in events
         if e["kind"] == "step" and e["metrics"].get(ge.PIPELINE_PASS_METRIC) == ge.GENERATE_PASS
     ]
-    assert [e["step"] for e in generating] == [20, 40, 40, 60, 80, 80]
+    # The batch runner's own steps (one per batch of 16, its overflow counted from the start),
+    # then each system's tally, counted across both systems.
+    assert [e["step"] for e in generating] == [17, 33, 40, 40, 57, 73, 80, 80]
     assert {e["total_steps"] for e in generating} == {2 * _N}
-    assert [e["metrics"]["system"] for e in generating] == [1, 1, 1, 2, 2, 2]
-    assert generating[2]["metrics"]["overflow"] == 1.0  # the first system's own tally
+    assert [e["metrics"]["system"] for e in generating] == [1, 1, 1, 1, 2, 2, 2, 2]
+    assert generating[3]["metrics"]["overflow"] == 1.0  # the first system's own tally
     assert generating[-1]["metrics"]["generated"] == 2 * _N
 
 
@@ -619,7 +716,12 @@ def test_a_graded_run_generates_then_the_judge_grades_at_the_outputs_commit(
     assert destination == f"u/evals@{report_commit}"
     # Generation first, then the judge: one model at a time.
     assert env["order"] == [("generate", "org/cand"), ("judge", "org/judge")]
-    assert ge.models_in_order(spec) == (("org/cand", SHA_MODEL), ("org/judge", SHA_JUDGE))
+    loads = ge.models_in_order(spec)
+    assert [(m.role, m.system, m.model_id, m.commit, m.engine) for m in loads] == [
+        ("generate", "candidate", "org/cand", SHA_MODEL, "vllm_chat"),
+        ("judge", None, "org/judge", SHA_JUDGE, "vllm_chat"),
+    ]
+    assert [(m.dtype, m.tensor_parallel_size) for m in loads] == [(None, 1), (None, 1)]
     (generation,) = env["generated"]
     assert generation.id_column == "item_id"
     assert generation.hyperparams.engine == "vllm_chat"
@@ -875,3 +977,152 @@ def test_the_existing_specs_take_nothing_new() -> None:
         )
     with pytest.raises(ValidationError):
         er.EvalSpec.model_validate({**_spec_body(), "evaluation": _label_settings()})
+
+
+# ------------------------------------------------------------------ one model at a time
+
+
+def _two_graded_systems() -> list[dict[str, Any]]:
+    return [
+        {"generate": _chat()},
+        {"generate": {**_chat("second", "org/second"), "model_revision": SHA_MODEL_2}},
+    ]
+
+
+def test_every_model_server_reads_only_its_own_log(env: dict[str, Any]) -> None:
+    """Each server appends to the same two logs in the working directory and the run reads the
+    first dtype line there, so without setting them aside the judge would be recorded as served
+    in the candidate's dtype."""
+    env["dtypes"] = {"org/cand": "float16", "org/second": "float32", "org/judge": "bfloat16"}
+    _run(_grade_spec(systems=_two_graded_systems()), env["tmp"])
+    assert env["served"] == {"org/cand": "float16", "org/second": "float32"}
+    report = _metrics("strata-grade-results", "gen1", env["tmp"])
+    assert report["judge"]["serving"]["dtype"]["served"] == "bfloat16"
+    # Each generated system's manifest, as pushed, records its own server.
+    outputs_commit = _Hub.commits[0]
+    for name, dtype in (("candidate", "float16"), ("second", "float32")):
+        path = _Hub.named[("u/evals", outputs_commit, f"outputs/{name}/manifest.json")]
+        assert json.loads(path.read_text())["serving"]["dtype"]["served"] == dtype
+        logs = env["tmp"] / "home" / "strata-generate-eval" / "gen1" / "logs" / name
+        assert f"dtype=torch.{dtype}" in (logs / "serve.stdout.log").read_text()
+
+
+@pytest.mark.parametrize("chat", [False, True])
+def test_a_failed_generation_leaves_no_evidence_of_its_own_as_the_runs(
+    env: dict[str, Any], chat: bool
+) -> None:
+    """The batch runner writes its receipt (and a chat run its failed rows) before it fails; the
+    working directory must not offer them as this run's."""
+    if chat:
+        env["failing"] = {("org/cand", i) for i in range(_N)}
+        spec = _grade_spec()
+        _baseline_outputs(env)
+    else:
+        env["too_long"] = True  # every row over the limit: the real scoring path refuses the run
+        spec = _label_spec()
+        _baseline_predictions(env)
+    with pytest.raises(RunError):
+        _run(spec, env["tmp"])
+    assert not (env["tmp"] / "receipt.json").exists()
+    assert not (env["tmp"] / "failed_rows.json").exists()
+    assert not (env["tmp"] / "serve.stdout.log").exists()
+    assert _Hub.commits == []
+
+
+def _readings(monkeypatch: pytest.MonkeyPatch, values: list[float]) -> list[float]:
+    seen: list[float] = []
+
+    def _read() -> float:
+        value = values[min(len(seen), len(values) - 1)]
+        seen.append(value)
+        return value
+
+    monkeypatch.setattr(ge, "_memory_in_use", _read)
+    monkeypatch.setattr(ge, "_RELEASE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(ge, "_RELEASE_POLL_S", 0.001)
+    return seen
+
+
+def test_the_next_model_waits_for_the_last_ones_memory(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Before the first model, then held for two looks, then back within the slack.
+    seen = _readings(monkeypatch, [1000.0, 30000.0, 30000.0, 1500.0])
+    systems = [
+        {"generate": _classify()},
+        {"generate": {**_classify("second", "org/second"), "model_revision": SHA_MODEL_2}},
+    ]
+    _run(_label_spec(systems), env["tmp"])
+    assert env["order"] == [("generate", "org/cand"), ("generate", "org/second")]
+    # One reading before, three while waiting between the two; none after the last, since the
+    # evaluation runner loads no model.
+    assert len(seen) == 4
+
+
+def test_memory_that_is_never_released_stops_the_run_before_the_next_model(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _readings(monkeypatch, [1000.0, 30000.0])
+    _baseline_outputs(env)
+    with pytest.raises(RunError, match="candidate's model held was not released"):
+        _run(_grade_spec(), env["tmp"])
+    assert env["order"] == [("generate", "org/cand")]  # the judge never started
+    assert _Hub.commits == []
+
+
+# ------------------------------------------------------------------ labels a run can read
+
+
+def _label_refused(system: dict[str, Any], match: str, **settings: Any) -> None:
+    _refused(
+        {
+            "evaluation": {
+                "settings": _label_settings(**settings),
+                "systems": [{"generate": system}],
+            }
+        },
+        match,
+    )
+
+
+def test_generated_labels_must_be_declared_labels() -> None:
+    renamed = _classify()
+    renamed["hyperparams"]["label_alias"] = {"0": "ENT", "1": "contradiction", "2": "neutral"}
+    _label_refused(renamed, r"does not declare.*\['ENT'\]")
+    # label_aliases spell it as declared: accepted.
+    ge.GenerateEvalSpec.model_validate(
+        _spec_body(
+            evaluation={
+                "settings": _label_settings(),
+                "systems": [{"generate": {**renamed, "label_aliases": {"ENT": "entailment"}}}],
+            }
+        )
+    )
+    tokens = {
+        **_classify(),
+        "hyperparams": {
+            "engine": "hf_label_logits",
+            "dtype": "float32",
+            "label_tokens": [
+                {"label": "yes", "token": " yes"},
+                {"label": "no", "token": " no"},
+            ],
+        },
+    }
+    _label_refused(tokens, r"does not declare.*\['no', 'yes'\]")
+
+
+def test_a_calibrated_read_needs_a_logit_column_for_every_declared_label() -> None:
+    calibration = {"calibration": {"fit_column": "tier", "fit_value": "easy"}}
+    excluded = _classify()
+    excluded["hyperparams"]["label_alias"] = {"0": "entailment", "1": "contradiction", "2": None}
+    _label_refused(excluded, r"no logit column.*\['neutral'\]", **calibration)
+    # The same system without calibration is admitted: its neutral rows are simply never predicted.
+    ge.GenerateEvalSpec.model_validate(
+        _spec_body(evaluation={"settings": _label_settings(), "systems": [{"generate": excluded}]})
+    )
+    _label_refused(
+        _classify(),
+        "writes its logits as logit_",
+        calibration={"logit_prefix": "score_"},
+    )

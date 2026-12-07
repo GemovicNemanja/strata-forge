@@ -1227,13 +1227,27 @@ template's placeholder coverage), and the completed scoring settings with
 placeholder commit for that check only. ``generation_spec(system)`` and
 ``scoring_spec(commit)`` return the runners' own specs. A criterion with a
 ``gold_column`` is refused, because the grader reads human scores from each output
-file and a generated file has none.
+file and a generated file has none. A generated gold-label system is held to the
+labels it can produce (``label_alias`` values, or ``label_tokens``): after
+``label_aliases`` each must be a declared label, and with ``calibration`` the prefix
+must be ``logit_`` and every declared label needs its own logit column. A trained
+verifier scored without an alias names its labels only when loaded, so it is checked
+by the scorer instead.
 
 The run has two passes:
 
 1. **Generate.** The generated systems run one at a time, in the order listed,
    through the batch-inference runner, over every row of the pinned split at the
-   model's pinned commit, with results kept on the machine. Each system's
+   model's pinned commit, with results kept on the machine. After each one, whether
+   it succeeded or failed, its receipt and failed-row record are removed from the
+   working directory and its model server's ``serve.stdout.log`` /
+   ``serve.stderr.log`` are moved to ``logs/<system>/`` under the run's staging
+   directory: every server appends to those two files and a run reads the dtype it
+   served from the first line there, so each server, the judge's included, must
+   start with logs of its own. Before another model loads (the next system's or the
+   judge's), the run waits up to 180 s for the accelerator memory in use to fall back
+   within 1 GiB of what it was before the first model loaded, and fails naming the
+   system if it does not; a machine that reports no memory is not waited on. Each system's
    ``results.parquet`` and ``manifest.json`` are copied as they finish, and then all
    of them are pushed in ONE commit to ``outputs/<system>/results.parquet`` and
    ``outputs/<system>/manifest.json``. A row whose generation failed stays in the
@@ -1245,8 +1259,10 @@ The run has two passes:
    ``custom_id`` = the gold id as text, or by position without a gold id column,
    admitted through the generated manifest as for any batch run), and the evaluation
    runner or the grader runs on them. It pushes its report in a second commit, which
-   the ``end`` event names (``<repo>@<commit>``); at that commit the repo holds the
-   report and the outputs it scored.
+   the ``end`` event names (``<repo>@<commit>``). The report records the commit it
+   read each generated file at (its per-system pins); a reader, a later attempt
+   included, reads the outputs there and never at the report's own commit, which a
+   push to the same repo in between could have changed.
 
 The reports are ``strata.eval.report/v1`` and ``strata.eval.grades/v1`` unchanged, and
 so are their rules: a generation that failed for a case is the grader's
@@ -1254,6 +1270,17 @@ so are their rules: a generation that failed for a case is the grader's
 coverage is ``unresolved`` and decides no gate. Stable case ids (the gold id
 column, else the position in the pinned split) are what lets a later attempt
 regenerate only the unscored cases.
+
+What a control plane owes the run:
+
+- **The output repo is protected data.** It holds generated outputs over the gold
+  split, which may be a sealed one, so the control plane registers it as a protected
+  repo before launch, and every read of it in a browser goes through the same
+  admission as the split itself.
+- **The launch body is bounded.** A system that renders compiled prompt builds
+  carries each build inline in this spec, so several builds can approach a launch
+  size limit (strata-server bounds a launch body at 65,536 bytes); the control plane
+  measures the composed spec, not only the request that named the builds.
 
 The run refuses to start without a write token, since the scorer reads the
 generated files back at a Hub commit. A graded run that generates and names a gold
@@ -1263,10 +1290,12 @@ integer ids would leave every generated output unjoined. The receipt is the
 scorer's; each generation's own receipt and failed-row record are removed when it
 finishes.
 
-``models_in_order(spec)`` lists every model the run loads, as ``(model_id, commit)``,
-in load order: each generated system's, then the judge's. Only one is loaded at a
-time (a chat model's server exits before the next starts, and a scoring engine's
-memory is released), so a memory estimate is the largest of them, not their sum.
+``models_in_order(spec)`` lists every model the run loads, in load order, as
+``ModelLoad`` records (``role`` ``generate`` or ``judge``, ``system``, ``model_id``,
+``commit``, ``engine``, the requested ``dtype`` and ``tensor_parallel_size``): each
+generated system's, then the judge's. Only one is loaded at a time, and the run
+waits for each one's memory to come back before the next, so a memory estimate is
+the largest of them, not their sum.
 
 **Progress** is one stream. Every event carries ``pipeline_pass`` in its metrics
 (``1`` = generate, ``2`` = score; ``PIPELINE_PASSES`` names them), except the final
