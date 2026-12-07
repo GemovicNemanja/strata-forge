@@ -207,6 +207,17 @@ commit_url = await hub.upload_files(
 )
 # create_repo(private=True, exist_ok=True) leaves an existing repo's visibility as it is.
 assert await hub.is_private("me/run-results", repo_type="dataset")
+# Stage files one at a time (hashed, and a large file's content uploaded) with nothing visible
+# in the repo, then make them ONE commit. Content the Hub already holds is not uploaded again,
+# so re-running a stopped push resumes it. parent_commit makes the Hub refuse the commit when
+# the branch head moved.
+staged = [
+    await hub.stage_file("./ckpt/model.safetensors", "model.safetensors", "me/llama-sft"),
+    await hub.stage_file("./ckpt/config.json", "config.json", "me/llama-sft"),
+]
+commit = await hub.commit_staged(
+    staged, "me/llama-sft", commit_message="import", parent_commit=head_commit
+)
 ```
 
 ### Convenience push/pull

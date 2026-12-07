@@ -272,8 +272,9 @@ The package ships these runners over that plumbing:
 ``finetune_runner`` (train with :mod:`strata_forge.training`, push the
 adapter or merged model to the Hub), ``plugin_runner`` (run an
 operator-allow-listed plugin build in a credential-free child process; see
-[plugins.md](plugins.md)) and ``recipe_runner`` (execute a dataset recipe
-revision and push the dataset it makes). All read an inert JSON spec from
+[plugins.md](plugins.md)), ``recipe_runner`` (execute a dataset recipe
+revision and push the dataset it makes) and ``hub_push_runner`` (push a
+checked folder on the machine to a repo in one commit). All read an inert JSON spec from
 ``STRATA_RUN_CONFIG``, take the Hugging Face token only from the private
 secrets file the backend wrote beside the job, and append the same ``ProgressEvent`` stream to
 ``FORGE_PROGRESS_PATH`` — so an orchestrator reads one protocol regardless
@@ -803,6 +804,62 @@ the generation counts, plus a preview's capped ``sample``; a materialization's
 summary holds no value. The ``end`` event carries ``rows``,
 ``synthetic_rows``, ``excluded`` and ``splits``; its message is
 ``<repo>@<commit>`` (``preview`` for a preview).
+
+### Hub push runner (`hub_push_runner`)
+
+``python -m strata_forge.pipelines.hub_push_runner`` pushes a folder that is
+already on the machine (a model saved there, a run's outputs) to a Hugging
+Face repo as ONE commit, so its bytes go from the machine to the Hub and never
+through the control plane. ``HubPushSpec`` names an absolute ``folder``, the
+destination ``repo_id`` (``owner/name``) and ``repo_type`` (``model`` or
+``dataset``), ``private`` (default true: a public destination is refused,
+checked before the first upload and again at the commit; false is an explicit
+choice of a public repo), a one-line ``commit_message`` (at most 200
+characters), an optional ``parent_commit`` (a full commit id) and
+``expected``: the files a control plane checked, at most ``MAX_FILES`` (256),
+each a relative ``path`` (no ``..``, ``.``, empty segment, backslash, control
+character or ``.git`` segment), ``size`` and ``mtime_ns``. The commit holds
+exactly those files; nothing else in the folder is read. The runner never
+creates or deletes a repo, and needs the account's write token.
+
+- **The folder is checked again first.** Each expected file must resolve to a
+  regular file inside the folder (a symlink whose target leaves it is refused,
+  one inside it is pushed as its target) with the recorded size and
+  modification time. Any difference refuses the push before a byte is sent,
+  naming up to five of the files.
+- **What may be pushed.** A file matching ``PICKLE_WEIGHT_PATTERNS`` (formats
+  that can run code when loaded: ``.bin``, ``.pt``, ``.pth``, ``.pkl``,
+  ``.ckpt``, ``.npy`` and the rest; the same list the plugin runner never
+  downloads) is refused in every push, and a ``model`` push must carry at least
+  one ``.safetensors`` file.
+- **Staged, then one commit.** Each file is staged without a commit
+  (``HFHubClient.stage_file``: hashed, and its content uploaded when the Hub
+  stores it in LFS or Xet), then checked again (same inode, size and
+  modification time), and every file and the destination's visibility are
+  checked once more before ``HFHubClient.commit_staged`` makes the one commit,
+  on ``parent_commit`` when the spec names one (the Hub refuses it when the
+  head moved).
+- **Progress.** A ``start`` event (``files``, ``bytes_total``), then per file a
+  ``step`` event when its upload starts (``file_state`` 1) and when it is
+  staged (``file_state`` 2), each with ``file_index`` (its position in
+  ``expected``), ``file_bytes``, ``bytes_pushed`` and ``bytes_total``, the
+  path as the message, and ``step`` / ``total_steps`` as files staged of all
+  files; a file with no event yet is waiting. ``bytes_pushed`` advances when a
+  file is staged: the Hub library reports no byte count inside a file, and a
+  ticking phase says how long the current file has been going.
+- **Outcome.** The ``end`` event's message is ``<repo>@<commit>``, and
+  ``receipt.json`` (``strata.push.receipt/v1``, ``kind`` ``hub_push``) in the
+  workdir records the repo, the parent, the commit and every file's path, size
+  and SHA-256. A failure before the commit says ``stopped at <pushed> of
+  <total> bytes, nothing was committed`` and carries both counts as metrics; a
+  commit request that fails says the commit was not confirmed.
+- **Stop and resume.** A stop (SIGTERM) lands between operations and commits
+  nothing. Re-running the same spec resumes: content the Hub already holds is
+  not uploaded again. A stop that arrives while the commit request is in flight
+  cannot recall it; the runner waits for the answer and reports the commit
+  (``stop_requested`` in the receipt).
+- **Machine.** It needs only the ``storage`` extra, a clean-install matrix leg
+  of its own.
 
 ### Evaluation runner
 

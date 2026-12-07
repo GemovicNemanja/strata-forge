@@ -90,6 +90,7 @@ __all__ = [
     "MAX_PHASE_CHARS",
     "MAX_SECRETS_FILE_BYTES",
     "PHASE_TICK_SECONDS",
+    "PICKLE_WEIGHT_PATTERNS",
     "RECEIPT_FILENAME",
     "RECEIPT_SCHEMA",
     "REPO_ID_RE",
@@ -165,6 +166,23 @@ _PACKAGED_DATASET_BUILDERS = frozenset(
         "webdataset",
         "xml",
     }
+)
+#: Files a runner never downloads as a model input or pushes as a model's weights: each format can
+#: execute code when it is loaded. Matched against a file's name, lowercased.
+PICKLE_WEIGHT_PATTERNS: tuple[str, ...] = (
+    "*.bin",
+    "*.pt",
+    "*.pth",
+    "*.pkl",
+    "*.pickle",
+    "*.ckpt",
+    "*.joblib",
+    "*.dill",
+    "*.npy",
+    "*.npz",
+    "*.keras",
+    "*.h5",
+    "*.hdf5",
 )
 # A phase message is a short human phrase. Capped because the sink is reachable from public API:
 # a caller's hook must not be able to grow the file the orchestrator tails without bound.

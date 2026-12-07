@@ -30,6 +30,17 @@ to `dev`; cutting a release renames that heading to the version and its date (se
   more is refused.
 - `strata_forge.pipelines.finetune_runner.estimate_spec_memory(spec, shape)`: the same estimate for
   a fine-tuning spec, its settings read from the method config the runner builds from it.
+- A hub push runner, `strata_forge.pipelines.hub_push_runner`: pushes a folder already on the
+  machine to an existing Hugging Face repo as one commit and reports its id (`HubPushSpec`: the
+  folder, the destination, whether it must be private, the commit message, an optional parent
+  commit and the checked files with their sizes and modification times). The folder is checked
+  again before anything is sent (a drifted file, or a symlink that leaves the folder, is refused),
+  pickle-capable files are never pushed and a model push carries safetensors weights. Files are
+  staged one at a time with per-file progress, then committed once; a stop or failure commits
+  nothing, and re-running the spec resumes. `HFHubClient.stage_file` and
+  `HFHubClient.commit_staged` stage and commit; `PICKLE_WEIGHT_PATTERNS` moves to
+  `pipelines._common` (still exported by `plugin_runner`). The clean-install matrix gains
+  `storage` and the smoke script `check_hub_push`.
 
 ## [0.9.0] - 2026-11-19
 

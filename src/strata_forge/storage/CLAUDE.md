@@ -16,8 +16,10 @@ push-pull semantics on the HuggingFace Hub.
 - :data:`FileInfo` — per-entry metadata type alias.
 - :class:`HFHubClient` — async wrapper over
   ``huggingface_hub.HfApi``. Repo lifecycle (create / delete /
-  list), single-file ops, whole-repo snapshots, convenience
-  push/pull wrappers for both models and datasets.
+  list), single-file ops, whole-repo snapshots, one-commit pushes
+  of exactly the files named (staged one file at a time with
+  ``stage_file`` + ``commit_staged``, or ``upload_files``),
+  convenience push/pull wrappers for both models and datasets.
 - :data:`RepoType` — ``"model"`` / ``"dataset"`` / ``"space"``
   Literal alias.
 

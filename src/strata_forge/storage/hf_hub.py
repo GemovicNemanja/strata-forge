@@ -352,6 +352,63 @@ class HFHubClient:
         oid: Any = getattr(result, "oid", None)
         return str(oid) if isinstance(oid, str) and oid else str(result)
 
+    async def stage_file(
+        self,
+        local_path: str | Path,
+        path_in_repo: str,
+        repo_id: str,
+        *,
+        repo_type: RepoType = "model",
+    ) -> Any:
+        """Hash one file and upload its content to ``repo_id`` WITHOUT committing it.
+
+        Returns the staged addition to hand to :meth:`commit_staged`. A large file's content is
+        uploaded now (LFS or Xet, as the Hub chooses), so the commit that follows carries only
+        references; a small file the Hub keeps in git is carried inline by that commit. Content
+        the Hub already holds is not sent again, which is what lets a stopped push be re-run
+        from roughly where it stopped. Nothing is visible in the repo until a commit.
+        """
+        hf_mod = self._import_hf()
+        api = self._api()
+        addition: Any = await asyncio.to_thread(
+            hf_mod.CommitOperationAdd, path_in_repo=path_in_repo, path_or_fileobj=str(local_path)
+        )
+        await asyncio.to_thread(
+            api.preupload_lfs_files, repo_id=repo_id, additions=[addition], repo_type=repo_type
+        )
+        return addition
+
+    async def commit_staged(
+        self,
+        additions: Sequence[Any],
+        repo_id: str,
+        *,
+        repo_type: RepoType = "model",
+        commit_message: str,
+        parent_commit: str | None = None,
+    ) -> str:
+        """Commit additions staged by :meth:`stage_file` in ONE commit.
+
+        ``parent_commit`` makes the Hub refuse the commit when the branch head is no longer that
+        commit, so nothing another writer pushed in between is built on unseen. Returns the new
+        commit's id when the Hub reports one, else the commit URL.
+        """
+        if not additions:
+            msg = "commit_staged needs at least one staged file"
+            raise ValueError(msg)
+        api = self._api()
+        kwargs: dict[str, Any] = {
+            "repo_id": repo_id,
+            "repo_type": repo_type,
+            "operations": list(additions),
+            "commit_message": commit_message,
+        }
+        if parent_commit is not None:
+            kwargs["parent_commit"] = parent_commit
+        result: Any = await asyncio.to_thread(api.create_commit, **kwargs)
+        oid: Any = getattr(result, "oid", None)
+        return str(oid) if isinstance(oid, str) and oid else str(result)
+
     async def replace_files(
         self,
         files: Mapping[str, str | Path],

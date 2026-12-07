@@ -64,6 +64,7 @@ from strata_forge.pipelines._common import (
     LEGACY_TOKEN_ENV,
     MANIFEST_FILENAME,
     MANIFEST_SCHEMA,
+    PICKLE_WEIGHT_PATTERNS,
     RunError,
     RunSecrets,
     build_receipt,
@@ -131,22 +132,6 @@ __all__ = [
     "plugin_environ",
 ]
 
-#: Model-input files never downloaded: each format can execute code when it is loaded.
-PICKLE_WEIGHT_PATTERNS: tuple[str, ...] = (
-    "*.bin",
-    "*.pt",
-    "*.pth",
-    "*.pkl",
-    "*.pickle",
-    "*.ckpt",
-    "*.joblib",
-    "*.dill",
-    "*.npy",
-    "*.npz",
-    "*.keras",
-    "*.h5",
-    "*.hdf5",
-)
 #: How much of a failed plugin's standard error the run record keeps (scrubbed).
 STDERR_TAIL_CHARS = 2000
 #: The wall-clock limit on building a git source's wheel inside the sandbox.

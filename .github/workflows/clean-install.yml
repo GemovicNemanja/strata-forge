@@ -106,8 +106,9 @@ jobs:
       matrix:
         # The extras strings strata-server installs on a run's machine, verbatim
         # (`_INFERENCE_EXTRAS` / `_BENCHMARK_EXTRAS` / `_FINETUNE_EXTRAS` / `_EVAL_EXTRAS` /
-        # `_GRADE_EXTRAS` / `_RECIPE_EXTRAS` in its run_tasks.py), plus `all`. This list IS what a
-        # VM installs: when the server's strings change, this matrix changes with them.
+        # `_GRADE_EXTRAS` / `_RECIPE_EXTRAS` in its run_tasks.py, and the hub-push job's `storage`),
+        # plus `all`. This list IS what a VM installs: when the server's strings change, this
+        # matrix changes with them.
         extras:
           - "serving,storage,hf"  # batch-inference machine
           - "serving,storage,hf,scoring"  # benchmark machine
@@ -115,6 +116,7 @@ jobs:
           - "scoring,storage,hf"  # evaluation machine
           - "serving,scoring,storage,hf"  # graded-evaluation machine (LLM grader)
           - "storage,hf"  # dataset-recipe machine (a recipe with no generation step)
+          - "storage"  # hub-push machine (a folder pushed to the Hub in one commit)
           - "all"
     steps:
       - uses: actions/checkout@v4

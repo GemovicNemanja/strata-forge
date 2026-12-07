@@ -58,6 +58,7 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
@@ -1689,6 +1690,50 @@ def check_recipe() -> None:
             raise SmokeError(msg)
 
 
+def check_hub_push() -> None:
+    """The installed Hub library stages and commits as the push runner calls it.
+
+    The runner tests fake ``huggingface_hub``; this builds a real ``CommitOperationAdd`` from a
+    checked folder (the hash the receipt records) and holds the two calls the runner makes,
+    ``preupload_lfs_files`` and ``create_commit``, to the keywords it passes.
+    """
+    from huggingface_hub import CommitOperationAdd, HfApi
+
+    from strata_forge.pipelines import hub_push_runner
+
+    content = b"\x00" * 64
+    with tempfile.TemporaryDirectory() as tmp:
+        weights = Path(tmp) / "model.safetensors"
+        weights.write_bytes(content)
+        info = weights.stat()
+        spec = hub_push_runner.HubPushSpec.model_validate(
+            {
+                "folder": tmp,
+                "repo_id": "me/smoke",
+                "repo_type": "model",
+                "expected": [
+                    {"path": "model.safetensors", "size": 64, "mtime_ns": info.st_mtime_ns}
+                ],
+                "commit_message": "smoke",
+            }
+        )
+        (local,) = hub_push_runner._check_folder(spec)  # pyright: ignore[reportPrivateUsage]
+        addition = CommitOperationAdd(path_in_repo=local.path, path_or_fileobj=local.real)
+        digest = hub_push_runner._sha256(addition)  # pyright: ignore[reportPrivateUsage]
+        if digest != hashlib.sha256(content).hexdigest():
+            msg = f"a staged file hashed as {digest}"
+            raise SmokeError(msg)
+    calls = {
+        "preupload_lfs_files": {"repo_id", "additions", "repo_type"},
+        "create_commit": {"repo_id", "repo_type", "operations", "commit_message", "parent_commit"},
+    }
+    for name, keywords in calls.items():
+        missing = keywords - set(inspect.signature(getattr(HfApi, name)).parameters)
+        if missing:
+            msg = f"HfApi.{name} takes no {sorted(missing)}"
+            raise SmokeError(msg)
+
+
 def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
     checks: list[tuple[str, Callable[[], None]]] = [
         ("installed distribution", check_install),
@@ -1705,6 +1750,10 @@ def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
                 check_finetune_case(method, fmt, adapter)
 
             checks.append((f"finetune {method} / {fmt} / {adapter}", case))
+    if "storage" in extras:
+        checks.append(
+            ("a folder push stages and commits as the hub library takes it", check_hub_push)
+        )
     if {"storage", "hf"} <= extras:
         checks.append(("a dataset recipe writes and reads back its Parquet", check_recipe))
     if {"scoring", "storage", "hf"} <= extras:

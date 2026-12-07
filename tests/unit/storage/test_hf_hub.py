@@ -49,6 +49,9 @@ class _FakeApi:
     def create_branch(self, **kwargs: Any) -> None:
         self.calls.append(("create_branch", kwargs))
 
+    def preupload_lfs_files(self, **kwargs: Any) -> None:
+        self.calls.append(("preupload_lfs_files", kwargs))
+
 
 @pytest.fixture
 def fake_hf(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
@@ -196,6 +199,47 @@ class TestRepoLifecycle:
             _commit_info,
         )
         assert await client.upload_files({"a.json": "/a.json"}, "me/out") == "f" * 40
+
+    async def test_stage_file_uploads_without_a_commit(self, fake_hf: dict[str, Any]) -> None:
+        client = HFHubClient()
+        staged = await client.stage_file(
+            Path("/m/model.safetensors"), "model.safetensors", "me/m", repo_type="model"
+        )
+        assert staged == (
+            "add",
+            {"path_in_repo": "model.safetensors", "path_or_fileobj": "/m/model.safetensors"},
+        )
+        ((name, kwargs),) = fake_hf["last_api"].calls
+        assert name == "preupload_lfs_files"
+        assert kwargs == {"repo_id": "me/m", "additions": [staged], "repo_type": "model"}
+
+    async def test_commit_staged_is_one_commit_on_the_named_parent(
+        self, fake_hf: dict[str, Any]
+    ) -> None:
+        client = HFHubClient()
+        staged = [("add", {"path_in_repo": "a"}), ("add", {"path_in_repo": "b"})]
+        await client.commit_staged(
+            staged, "me/m", repo_type="model", commit_message="import", parent_commit="a" * 40
+        )
+        ((name, kwargs),) = fake_hf["last_api"].calls
+        assert name == "create_commit"
+        assert kwargs == {
+            "repo_id": "me/m",
+            "repo_type": "model",
+            "operations": staged,
+            "commit_message": "import",
+            "parent_commit": "a" * 40,
+        }
+
+    async def test_commit_staged_without_a_parent_sends_none(self, fake_hf: dict[str, Any]) -> None:
+        client = HFHubClient()
+        await client.commit_staged([("add", {})], "me/d", repo_type="dataset", commit_message="m")
+        ((_, kwargs),) = fake_hf["last_api"].calls
+        assert "parent_commit" not in kwargs
+
+    async def test_commit_staged_refuses_an_empty_commit(self, fake_hf: dict[str, Any]) -> None:
+        with pytest.raises(ValueError, match="at least one"):
+            await HFHubClient().commit_staged([], "me/m", commit_message="m")
 
     async def test_replace_files_deletes_what_the_new_content_replaces_in_the_same_commit(
         self, fake_hf: dict[str, Any], monkeypatch: pytest.MonkeyPatch
