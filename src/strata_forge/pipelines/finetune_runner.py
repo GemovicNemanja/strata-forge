@@ -55,7 +55,7 @@ import sys
 import time
 from collections.abc import Mapping  # runtime: isinstance below
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -92,6 +92,12 @@ from strata_forge.training.dataset_format import (
 )
 from strata_forge.training.hardware import GpuSampler
 from strata_forge.training.loading import model_load_kwargs, tokenizer_load_kwargs
+from strata_forge.training.memory import (
+    MemoryEstimate,
+    ModelShape,
+    TrainingSetup,
+    estimate_training_memory,
+)
 from strata_forge.training.methods import (
     UnsupportedMethodError,
     check_format,
@@ -110,7 +116,7 @@ if TYPE_CHECKING:
     from strata_forge.training.methods import MethodSpec
     from strata_forge.training.progress import JsonlProgressWriter
 
-__all__ = ["FinetuneSpec", "check_spec", "load_spec", "main"]
+__all__ = ["FinetuneSpec", "check_spec", "estimate_spec_memory", "load_spec", "main"]
 
 # Where the trained artifact is written on the VM. OUTSIDE the per-run workdir the orchestrator
 # deletes on every terminal state, so a failed upload does not take the weights with it.
@@ -146,7 +152,10 @@ class LoraSpec(BaseModel):
     alpha: int = Field(default=32, ge=1, le=1024)
     dropout: float = Field(default=0.05, ge=0.0, le=1.0)
     # None -> peft's per-architecture defaults, which is the right answer for almost every model.
-    target_modules: tuple[str, ...] | None = None
+    # Bounded like the memory estimate that reads it: at most 64 names of at most 256 characters.
+    target_modules: tuple[Annotated[str, Field(max_length=256)], ...] | None = Field(
+        default=None, max_length=64
+    )
 
 
 class FinetuneSpec(BaseModel):
@@ -273,6 +282,27 @@ def check_spec(spec: FinetuneSpec) -> None:
         msg = f"calibration_split applies to seq_cls only, not {method.name}"
         raise RunError(msg)
     _trainer_config(spec, method, Path("/nonexistent/strata-check"))
+
+
+def estimate_spec_memory(spec: FinetuneSpec, model: ModelShape) -> MemoryEstimate:
+    """The run's estimated peak GPU memory, from its spec and the base model's metadata.
+
+    The settings are read from the method's own config built from the spec, the one the trainer
+    receives, so a default or an ``extra_trainer_args`` override counts exactly as it will train.
+    Runs :func:`check_spec` first: a spec it refuses has no estimate.
+    """
+    check_spec(spec)
+    method = pick_method(spec.method)
+    config = _trainer_config(spec, method, Path("/nonexistent/strata-check"))
+    setup = TrainingSetup.from_config(
+        config,
+        method=method.name,
+        adapter=spec.adapter,
+        lora_r=spec.lora.r,
+        lora_dropout=spec.lora.dropout,
+        target_modules=spec.lora.target_modules,
+    )
+    return estimate_training_memory(model, setup)
 
 
 def _peft_config(spec: FinetuneSpec, method: MethodSpec) -> LoRAConfig | QLoRAConfig | None:

@@ -35,6 +35,10 @@ Integration points:
   :func:`build_training_rows` — for callers that hold a job spec
   rather than Python. See
   [Driving training from a declaration](#driving-training-from-a-declaration).
+- **Memory estimate:** :func:`model_shape` / :class:`LinearLayer` /
+  :func:`estimate_training_memory` / :func:`estimate_inference_memory`
+  — a run's peak GPU memory from the model's metadata, explained. See
+  [Estimating GPU memory](#estimating-gpu-memory).
 
 Module rules: [`src/strata_forge/training/CLAUDE.md`](../../src/strata_forge/training/CLAUDE.md).
 Source: [`src/strata_forge/training/`](../../src/strata_forge/training/).
@@ -51,6 +55,7 @@ Source: [`src/strata_forge/training/`](../../src/strata_forge/training/).
 - [Chat-template formatting](#chat-template-formatting)
 - [Sequence packing](#sequence-packing)
 - [Driving training from a declaration](#driving-training-from-a-declaration)
+- [Estimating GPU memory](#estimating-gpu-memory)
 - [Lazy-import contract](#lazy-import-contract)
 - [Troubleshooting](#troubleshooting)
 
@@ -625,6 +630,125 @@ This bounds only the **declaration** path. `extra_trainer_args` remains an unres
 hatch for a caller driving `SFTRunner` / `PreferenceRunner` from Python — there the caller *is* the
 operator, and Forge does not block access to the underlying TRL surface. The distinction is who
 submitted the values, not what they are.
+
+## Estimating GPU memory
+
+`memory.py` estimates a run's peak memory on one GPU before anything is downloaded, from what a
+control plane can read without the weights: the model's `config.json` and either its safetensors
+header (tensor name to dtype and shape, merged across shards) or the Hub's per-dtype parameter
+counts (`safetensors.parameters`). It imports nothing heavy and touches no network or device.
+
+```python
+from strata_forge.training import TrainingSetup, estimate_training_memory, model_shape
+
+shape = model_shape(config, header=header)            # or parameter_counts={"BF16": 8_030_261_248}
+setup = TrainingSetup(
+    method="sft", adapter="lora", lora_r=16,
+    per_device_batch_size=4, max_length=2048, gradient_checkpointing=True,
+)
+estimate = estimate_training_memory(shape, setup)
+estimate.total_bytes        # int, or None when any component is unknown
+estimate.components         # weights, adapter, gradients, optimizer, activations, logits, ...
+estimate.assumptions        # what the figure rests on, in words
+estimate.fit(80 * 10**9)    # fits | may_not_fit | weights_exceed_gpu | unknown
+```
+
+A control plane holding a run spec calls
+`strata_forge.pipelines.finetune_runner.estimate_spec_memory(spec, shape)` instead: it runs
+`check_spec`, builds the method's config from the spec exactly as the runner does, and reads the
+settings through `to_trl_kwargs`, so a default or an `extra_trainer_args` override counts as it
+will train. The precision is the one TRL resolves: `fp16` when set, float32 only when `bf16` is
+explicitly off, else bf16 (TRL turns `bf16` on when neither is set, so a forge `precision="fp32"`
+on a TRL method trains under bf16 autocast; `seq_cls` passes its precision through). Activation
+checkpointing is on with `gradient_checkpointing` or FSDP's `activation_checkpointing`, the two
+ways transformers turns it on.
+
+**An estimate, never a measurement.** Every component carries its arithmetic (`basis`), the
+estimate lists its assumptions, and an input it cannot know makes that component `None` with the
+reason in `unknown`; the total is then `None` too. It never substitutes a guess:
+
+| Unknown | Effect |
+|---|---|
+| No parameter count, or a tensor dtype it does not know | weights, gradients, optimizer unknown |
+| A quantized checkpoint (`quantization_config`, F8/F6/F4 tensors, or integer tensors over 1% of the bytes, which are packed weights) | no training estimate; inference holds the stored bytes |
+| A `model_type` outside the architectures whose blocks the formula describes (SDPA decoders and encoders: llama, mistral, qwen2, qwen3, gemma, phi3, granite, olmo2, starcoder2, gpt2, bert, roberta, xlm-roberta), or mixture-of-experts blocks | activations unknown |
+| A config key the block formula needs (`hidden_size`, `num_hidden_layers`, `intermediate_size`, `num_attention_heads`, `num_key_value_heads`, `head_dim`) | activations unknown |
+| `max_length` set to `None` (the trainer does not truncate) | activations and logits unknown |
+| An `optim` other than AdamW or its 8-bit variants; SFT with the Liger kernel, an unknown `loss_type` or activation offloading | that component unknown |
+| `target_modules` that match no linear layer | adapter, gradients, optimizer unknown |
+
+**Bounded on untrusted metadata.** The config and header come from a repository someone else
+controls. At most `MAX_LAYERS` (4,096) blocks, dimensions up to `MAX_DIM` (2^20), tensor sizes,
+counts and byte totals up to `MAX_COUNT` (2^53), at most 2^20 header entries and 4,096 kinds of
+linear layer (past that, the config's formula stands in); a value past its bound is unknown, never
+a long computation or an overflow. Linear layers are held once per kind with a count
+(`LinearLayer`), so the work is proportional to the header's entries, never to a claimed layer
+count. `target_modules` holds at most `MAX_TARGET_MODULES` (64) names of at most 256 characters,
+in `TrainingSetup` and in a run spec's `LoraSpec` alike, and each name is matched only against the
+layers sharing its last component. Repo-supplied names (dtypes, `quant_method`, `model_type`, tensor names in
+errors) are reduced to word characters, at most 32, before they reach any text. Only the
+documented `ValueError` (a malformed header entry or count, or both sources given) surfaces.
+
+**The model, per component**, following the locked transformers, TRL and peft:
+
+- **weights**: the floating-point parameters at the dtype the runner loads them in: the
+  checkpoint's own for the TRL methods (transformers 5 loads `dtype="auto"`), float32 for
+  `seq_cls`, which also does not load an untied output head. A tied head the header stores twice
+  is held once. An absent `tie_word_embeddings` takes the model type's own config-class default
+  in the locked transformers (untied for llama, mistral, mixtral, qwen2, qwen2_moe, qwen3, phi,
+  phi3, granite, olmo, olmo2 and gpt_neox; tied for gemma, gemma2, gemma3_text, starcoder2,
+  gpt2, bert, roberta, xlm-roberta and deberta-v2); for any other type both stored tensors count. Under QLoRA every
+  linear layer inside the blocks is 4-bit NF4 in blocks of 64 with its quantization constants
+  (double-quantized, per `QLoRAConfig`'s default), the rest at the load dtype. ORPO prepares a
+  QLoRA model with peft's `prepare_model_for_kbit_training`, which upcasts the rest to float32;
+  under bf16 TRL recasts the embeddings and head back to bf16 and keeps the norms in float32.
+- **adapter, gradients, optimizer**: LoRA's `r x (in + out)` per adapted layer, in float32 (peft
+  keeps adapter weights in float32), with a gradient and two AdamW states each in the same dtype.
+  Under QLoRA, SFT, DPO and KTO cast the trainable weights to bf16 (QLoRA's recipe), so all three
+  are two bytes per weight; ORPO's kbit preparation keeps them in float32. A full
+  fine-tune keeps gradients and both states in the parameters' dtype. With `target_modules` unset
+  (peft's per-architecture default) the adapter is counted on every linear layer in the blocks, an
+  upper bound, and stated as one.
+- **reference_weights** (DPO, KTO): a second frozen copy of the model without an adapter; none
+  with an adapter (the reference pass disables it) or `precompute_ref_log_probs`.
+- **activations**: every token of one micro-batch at the maximum length (the worst case; DPO and
+  ORPO put 2 sequences per row through the model, while KTO's KL pass runs without gradients
+  before the policy pass). Per token and block a block saves `4h` residual and normalised values
+  plus `2(q + kv) + 4i` projection values for a gated MLP (`2i` ungated), with SDPA keeping no
+  attention-score matrix; two bytes each under bf16 / fp16, four in full float32. Under ORPO's
+  kbit preparation the float32 norms make the residual values float32, with autocast's 16-bit
+  copies of the two normed inputs. A gpt2, bert or roberta block also keeps its two hidden
+  dropout masks (one byte per value; a trainer that turns dropout off holds less). Each
+  LoRA-adapted module saves its input again on the adapter's path when the cast or dropout makes
+  a new tensor (a float32 adapter under 16-bit autocast keeps a 16-bit copy for `lora_A`; dropout
+  keeps its output and a one-byte mask); a bf16 QLoRA adapter without dropout saves nothing of
+  its own. With gradient checkpointing, one `h` input per
+  block plus one block recomputed.
+- **logits**, approximate and labelled so: the loss's tensors over the vocabulary at the start of
+  backward. SFT's default full cross-entropy (`nll`, `dft`) holds about 14 bytes per logit at
+  16-bit compute (the logits, the float32 copy the loss reads, the float32 log-softmax it keeps
+  and that output's gradient), 16 in float32; `chunked_nll` holds one 256-token chunk. DPO, ORPO
+  and KTO hold about 12 (the logits, a shifted copy, the per-row log-softmax and their gradients;
+  the reference pass's logits are transient and smaller), 16 in float32. Zero for a classifier.
+- **runtime**: the CUDA context and library workspaces, taken as 1 GiB.
+
+Gradient accumulation does not raise the peak, allocator fragmentation is not modelled, and one
+GPU holds the whole run, so compare against one device's memory.
+
+**Inference.** `estimate_inference_memory(shape, dtype=...)` is the weights alone. `dtype` is the
+engine's dtype policy and has no default, so the caller states it: an explicit dtype (a scoring
+engine's declared `float32` / `bfloat16`), `"checkpoint"` for the checkpoint's own, or
+`"vllm_auto"` for vLLM's `auto`, which serves a float32 checkpoint at 16 bits. A control plane
+must pass `"vllm_auto"` for a chat run that leaves vLLM's dtype to `auto`, or a float32 checkpoint
+is counted at twice its served size and `weights_exceed_gpu` can refuse a launch that would fit. A
+quantized checkpoint is held at its stored bytes. A serving engine sizes its KV cache from what
+the weights leave, so this is the figure to hold against a device when the question is whether the
+model loads at all.
+
+**The fit.** `MemoryEstimate.fit(gpu_bytes)` returns `weights_exceed_gpu` when the weights alone
+are larger than the device (the one verdict that should stop a launch), `may_not_fit` when the
+estimated peak is (a warning: the figure rests on worst-case assumptions a run can beat), `fits`,
+or `unknown` when the device or the estimate is unknown.
 
 ## The upstream contract
 
