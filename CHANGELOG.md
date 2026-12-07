@@ -72,6 +72,19 @@ to `dev`; cutting a release renames that heading to the version and its date (se
   at spec load. `models_in_order` lists each model the run loads (role, commit, engine, dtype,
   tensor-parallel size), one at a time, for a memory estimate. The existing runners, their specs
   and their reports are unchanged.
+- `strata_forge.pipelines.dataset_save_runner`: a dataset save runs one read-only SQL statement
+  over pinned Parquet (each source a Hub dataset repo at a full commit, one split and its files,
+  read as one named view) with DuckDB on the user's machine, and pushes the result to a private
+  dataset repo in ONE commit (`data/<split>-NNNNN-of-NNNNN.parquet`, `query.sql`, `manifest.json`
+  of kind `dataset_save`, `README.md`). The engine runs with external access off, only the
+  downloaded files and the output directory allowed, and its configuration locked. Held-out
+  sources need a held-out output split; an empty result or one past `row_cap` is refused. The
+  receipt records the commit, rows, bytes, files and columns; engine errors are reported with
+  every quoted value masked.
+- `strata_forge.datasets.readonly_sql.validate_read_only_sql`: the web app's read-only SQL
+  validator, ported rule for rule (one `SELECT` / `WITH` / `SUMMARIZE` over named relations only).
+- The `[query]` extra (`duckdb>=1.2,<2`), included in `[all]`, and the `query,storage` leg of the
+  clean-install matrix with a smoke check of the locked engine.
 
 ## [0.9.0] - 2026-11-19
 

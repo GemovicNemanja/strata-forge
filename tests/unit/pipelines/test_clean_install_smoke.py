@@ -131,6 +131,18 @@ class TestEvaluation:
             assert check not in [name for name, _ in smoke.plan(smoke.selected_extras(extras))]
 
 
+class TestDatasetSave:
+    def test_check_runs_offline(self) -> None:
+        smoke.check_dataset_save()
+
+    def test_only_a_machine_with_the_query_extra_runs_it(self) -> None:
+        check = "a dataset save runs its query on a locked engine"
+        for extras in ("query,storage", "all"):
+            assert check in [name for name, _ in smoke.plan(smoke.selected_extras(extras))]
+        for extras in ("storage,hf", "scoring,storage,hf", "serving,storage,hf"):
+            assert check not in [name for name, _ in smoke.plan(smoke.selected_extras(extras))]
+
+
 class TestRunConfig:
     def test_restores_the_previous_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("STRATA_RUN_CONFIG", "before")

@@ -30,6 +30,8 @@ It constructs, offline, everything a run constructs before it loads weights:
   parquet as its predictions and the trainer's ``calibration.json`` as its ``calibration_ref``;
 - the benchmark's timed forward pass and measurement loop on that classifier, its summary and its
   timings parquet;
+- a dataset save's locked-down DuckDB: one view over a local Parquet file, a read outside the
+  allowed paths refused by the engine, and the query written as Hub-named shards and read back;
 - every top-level module import and the CLI's ``--help``.
 
 Usage::
@@ -92,6 +94,7 @@ _REPORTED = (
     "datasets",
     "huggingface_hub",
     "vllm",
+    "duckdb",
 )
 
 #: Placeholder repo ids. They only have to pass ``validate_repo_id``; nothing is fetched.
@@ -1797,6 +1800,69 @@ def check_hub_push() -> None:
             raise SmokeError(msg)
 
 
+def check_dataset_save() -> None:
+    """The dataset save runner's engine, as the runner opens it, over a local Parquet file.
+
+    Covers what a fresh ``duckdb`` must still do for a save to be both possible and safe: accept
+    the startup config, honour ``allowed_paths`` / ``allowed_directories`` once external access is
+    off, refuse a read outside them, refuse a setting change once locked, read the statement as one
+    SELECT, and write the result as shards the runner renames to the Hub's layout.
+    """
+    import duckdb
+
+    from strata_forge.pipelines import dataset_save_runner as ds
+
+    sha = "0" * 40
+    spec = ds.DatasetSaveSpec.model_validate(
+        {
+            "sources": [
+                {
+                    "name": "rows",
+                    "hf_repo_id": _DATASET,
+                    "revision": sha,
+                    "split": "train",
+                    "files": ["data/train-00000-of-00001.parquet"],
+                }
+            ],
+            "sql": "SELECT n, n * 2 AS twice FROM rows WHERE n % 2 = 0",
+            "output_repo_id": _OUTPUT,
+        }
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source = root / "rows.parquet"
+        duckdb.sql(f"COPY (SELECT range AS n FROM range(10)) TO '{source}' (FORMAT parquet)")  # noqa: S608 -- a temp path this check made
+        (root / "outside.csv").write_text("a\n1\n")
+        outdir = root / "out"
+        outdir.mkdir()
+        scratch = root / "scratch"
+        scratch.mkdir()
+        con: Any = ds._connect(spec, scratch)  # pyright: ignore[reportPrivateUsage]
+        try:
+            ds._lock_down(con, {"rows": [source]}, outdir)  # pyright: ignore[reportPrivateUsage]
+            for refused in (
+                f"SELECT * FROM read_csv('{root}/outside.csv')",  # noqa: S608 -- must be refused
+                "SET enable_external_access = true",
+            ):
+                try:
+                    con.execute(refused)
+                except duckdb.Error:
+                    pass
+                else:
+                    msg = f"the locked engine ran {refused!r}"
+                    raise SmokeError(msg)
+            result = ds._run_query(con, spec, outdir / "data")  # pyright: ignore[reportPrivateUsage]
+        finally:
+            con.close()
+        names = [p.name for p in result["files"]]
+        if result["rows"] != 5 or names != ["train-00000-of-00001.parquet"]:
+            msg = f"the save wrote {result['rows']} rows as {names}"
+            raise SmokeError(msg)
+        if [c["name"] for c in result["columns"]] != ["n", "twice"]:
+            msg = f"the save's columns read back as {result['columns']}"
+            raise SmokeError(msg)
+
+
 def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
     checks: list[tuple[str, Callable[[], None]]] = [
         ("installed distribution", check_install),
@@ -1819,6 +1885,8 @@ def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
         )
     if {"storage", "hf"} <= extras:
         checks.append(("a dataset recipe writes and reads back its Parquet", check_recipe))
+    if {"query", "storage"} <= extras:
+        checks.append(("a dataset save runs its query on a locked engine", check_dataset_save))
     if {"scoring", "storage", "hf"} <= extras:
         checks.append(("evaluation spec, predictions, bootstrap and items", check_eval_spec))
     if {"serving", "scoring", "storage", "hf"} <= extras:

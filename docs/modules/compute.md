@@ -273,8 +273,10 @@ The package ships these runners over that plumbing:
 adapter or merged model to the Hub), ``plugin_runner`` (run an
 operator-allow-listed plugin build in a credential-free child process; see
 [plugins.md](plugins.md)), ``recipe_runner`` (execute a dataset recipe
-revision and push the dataset it makes) and ``hub_push_runner`` (push a
-checked folder on the machine to a repo in one commit). All read an inert JSON spec from
+revision and push the dataset it makes), ``hub_push_runner`` (push a
+checked folder on the machine to a repo in one commit) and
+``dataset_save_runner`` (run one read-only SQL query over pinned Parquet and
+push the result). All read an inert JSON spec from
 ``STRATA_RUN_CONFIG``, take the Hugging Face token only from the private
 secrets file the backend wrote beside the job, and append the same ``ProgressEvent`` stream to
 ``FORGE_PROGRESS_PATH`` — so an orchestrator reads one protocol regardless
@@ -927,6 +929,70 @@ repo, and needs the account's write token.
     refuses whole.
 - **Machine.** It needs only the ``storage`` extra, a clean-install matrix leg
   of its own.
+
+### Dataset save runner (`dataset_save_runner`)
+
+``python -m strata_forge.pipelines.dataset_save_runner`` runs one read-only SQL
+statement over pinned Parquet with DuckDB on the user's machine and pushes the
+result as a dataset, so a result too large for a browser never passes through
+the control plane. It needs the ``[query]`` extra (``duckdb``) and
+``[storage]``. ``DatasetSaveSpec`` carries:
+
+- ``sources``: one to ``MAX_SOURCES`` (8), each a Hub dataset repo
+  (``hf_repo_id``) at a full 40-character ``revision``, its ``split`` (and
+  ``config``, ``dataset_version`` for provenance) and ``files``, the split's
+  Parquet paths at that commit (relative ``.parquet`` paths, at most 4,096).
+  Each source is one view the statement reads by its ``name``, a plain
+  lowercase name that is not a DuckDB catalog name; names are unique.
+- ``sql``: at most 32 KiB, validated when the spec is parsed by
+  [``validate_read_only_sql``](datasets.md#read-only-sql) over the source
+  names, so a statement that is not one read-only query over the views is
+  refused before anything is fetched.
+- ``output_repo_id``: a private dataset repo (created private when missing,
+  refused when public, checked again at push), never one of the sources;
+  ``output_split`` (default ``train``).
+- ``row_cap`` (default 100,000,000; a larger result is refused, never cut),
+  ``memory_limit_mb`` and ``threads`` (DuckDB's, unset for its defaults) and
+  ``timeout_s`` (default 6 h; the query is interrupted past it, and on a
+  cancellation).
+
+Held-out data stays held out, as in a [recipe](datasets.md#dataset-recipes):
+when any source's split is not classified ``train`` (``split_class``), the
+output split must be classified held out. Every declared source counts as
+read. A protected or sealed repo is the control plane's to refuse at admission;
+the runner reads exactly the pins it is given.
+
+The run checks the output repo, downloads exactly the listed files at their
+commits with the run's Hub credential into the job's working directory, and
+opens DuckDB in memory with extension autoinstall and autoload off. It creates
+one view per source over exactly its files, then sets ``allowed_paths`` to
+those files and ``allowed_directories`` to the output directory, switches
+``enable_external_access`` off and sets ``lock_configuration``: from then on
+the engine itself refuses any other file or URL, ``ATTACH``, ``INSTALL`` /
+``LOAD`` and every setting change, whatever the statement says. The engine
+parses the statement again and it must be exactly one ``SELECT`` (the engine
+reads ``SUMMARIZE`` as one). The result is written with ``COPY`` as zstd
+Parquet shards of about ``SHARD_BYTES`` (512 MiB), renamed to
+``data/<split>-NNNNN-of-NNNNN.parquet``. A result with no rows is refused, and
+nothing is pushed.
+
+**Outputs**, in ONE commit that replaces the repo's managed paths
+(``data/``, ``query.sql``, ``manifest.json``, ``README.md``; anything else is
+untouched): the shards, ``query.sql`` (the statement), ``manifest.json``
+(``kind`` ``dataset_save``: the statement's SHA-256, every source pin and
+file list, ``holdout_sources``, the row cap and the output's rows, bytes, files
+and columns with their DuckDB types) and ``README.md`` (the card's split
+layout). ``receipt.json`` (``kind`` ``dataset_save``) records the output repo
+and the exact commit (``commit_oid``), ``rows`` for the split, and a
+``dataset_save`` block: split, ``held_out``, ``bytes``, ``files``, ``columns``
+(at most 1,024, with ``columns_total``), ``sql_sha256``, ``holdout_sources``
+and the source pins. No row value is in any of them. Stages: checking the
+repo and downloading the sources report ``load_model``, the query ``run``,
+writing and pushing ``push``; the ``end`` event carries ``rows``, ``bytes``,
+``files`` and ``columns`` and its message is ``<repo>@<commit>``. An engine
+error is reported by its first line with every quoted part masked and any
+``Input:`` echo dropped (``engine_message``), because an engine message can
+quote a row value.
 
 ### Evaluation runner
 

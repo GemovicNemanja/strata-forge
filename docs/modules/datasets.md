@@ -38,6 +38,7 @@ Source: [`src/strata_forge/datasets/`](../../src/strata_forge/datasets/).
 - [The Hugging Face bridge](#the-hugging-face-bridge)
 - [Synthetic-data primitives](#synthetic-data-primitives)
 - [Dataset recipes](#dataset-recipes)
+- [Read-only SQL](#read-only-sql)
 - [Lazy-import contract](#lazy-import-contract)
 - [Troubleshooting](#troubleshooting)
 
@@ -383,6 +384,30 @@ and `diff_tables` (rows added, removed and changed by row id, columns added and 
 control plane can record exactly which recipe produced a version. The golden fixture
 `tests/unit/datasets/recipe_golden.json` is the contract the app's browser preview is tested
 against: a semantic change regenerates it (`STRATA_WRITE_GOLDEN=1`) in the same change.
+
+## Read-only SQL
+
+`strata_forge.datasets.readonly_sql.validate_read_only_sql(sql, sources)` decides, without running
+anything, whether a statement is ONE read-only DuckDB query that reads only the relations named in
+`sources` (plain lowercase names; default `{"dataset"}`) and the CTEs it defines. It returns the
+reason it is not, or `None`. It is a port of the Strata web app's browser validator, rule for rule,
+so a statement one accepts the other accepts:
+
+- tokens follow DuckDB's lexer (plain, `E''` and dollar-quoted strings, quoted identifiers, `--`
+  and nesting `/* */` comments); anything unterminated, any control character other than tab,
+  newline, carriage return and form feed, and any non-ASCII character outside quotes is refused;
+- one statement opening with `SELECT`, `WITH` or `SUMMARIZE`, at most one trailing `;`;
+- no call to a file, URL, settings or catalog function (`read_parquet`, `read_csv`, `glob`,
+  `query`, `getenv`, `current_setting`, `duckdb_*`, `pragma_*`, ...), and no write, DDL or
+  session verb anywhere (`INSERT`, `COPY`, `ATTACH`, `INSTALL`, `LOAD`, `PRAGMA`, `SET`, ...): a
+  column with such a name is double-quoted;
+- every table source is a subquery, an allowed name or a CTE in scope, never a string literal
+  (DuckDB reads `FROM 'x.parquet'` as that file), a table function, a qualified name or a catalog
+  object.
+
+`is_relation_name` says whether a name may be offered as a source. The
+[dataset save runner](compute.md#dataset-save-runner-dataset_save_runner) runs a statement this
+accepts on an engine that is locked down as well.
 
 ## Lazy-import contract
 
