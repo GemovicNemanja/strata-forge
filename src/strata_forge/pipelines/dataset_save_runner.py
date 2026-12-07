@@ -34,7 +34,7 @@ Held-out data stays held out, as in a dataset recipe: a save that reads any spli
 as training (:func:`~strata_forge.datasets.recipe.split_class`) must name its output split as held
 out. Every declared source counts as read. A save never overwrites a split it did not read: an
 output split that already exists in the output repo is replaced only when the save read that split
-from that repo (filter ``train``, save it as the new ``train``). The split is written into the
+from that repo through the same config (filter ``train``, save it as the new ``train``). The split is written into the
 card's default config, which the receipt names.
 
 ``receipt.json`` in the job's working directory records the output repo and the exact commit, the
@@ -786,7 +786,7 @@ async def _execute(
                     relative,
                     list(upload),
                     _new_card_body(spec),
-                    may_replace=any(s.split == split for s in spec.own_sources),
+                    read=[(s.config, s.split) for s in spec.own_sources],
                 )
             except CardError as exc:
                 raise RunError(f"the save cannot update the repo's card: {exc}") from None

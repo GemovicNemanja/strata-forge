@@ -23,9 +23,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import yaml
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 __all__ = [
     "DATA_EXTENSIONS",
@@ -371,12 +374,13 @@ def merge_card(
     owned: list[str],
     body: str,
     *,
-    may_replace: bool,
+    read: Sequence[tuple[str | None, str]],
 ) -> MergedCard:
     """The card after this save: ``split`` listed by its exact ``shards``, everything else kept.
 
-    ``existing`` are the repo's paths at the parent commit and ``owned`` every path the save
-    writes. The split is written into the card's default config: the config marked ``default``,
+    ``existing`` are the repo's paths at the parent commit, ``owned`` every path the save
+    writes, and ``read`` the ``(config, split)`` pairs the save read from this repo at that
+    commit. The split is written into the card's default config: the config marked ``default``,
     else the one named ``default``, else the only config, else a new ``default`` config. With no
     ``configs`` in the card, the repo's other splits are listed from their Hub-named shards, and
     any other data-like file is refused, since the Hub would have read it under a naming rule this
@@ -384,8 +388,9 @@ def merge_card(
 
     Refused, so that no other split's content changes and nothing is overwritten unseen:
 
-    - ``split`` already exists (in the default config, or as Hub-named shards) and
-      ``may_replace`` is false, that is, the save did not read it;
+    - ``split`` already exists (in the default config, or as Hub-named shards) and the save did
+      not read that split THROUGH that config: reading ``train`` of another config (``raw``,
+      say) grants nothing over the default config's ``train``;
     - another split or config would read a path the save writes, or lists a file it deletes
       (this split's previous Hub-named shards).
 
@@ -393,6 +398,7 @@ def merge_card(
     """
     meta, old_body = card_parts(card)
     configs = _configs(meta)
+    described = configs is not None
     previous = shard_regex(split)
     deleted = [p for p in existing if previous.fullmatch(p) and p not in owned]
     kept = [p for p in existing if not previous.fullmatch(p)]
@@ -427,7 +433,13 @@ def merge_card(
         or bool(deleted)
         or any(p in owned for p in existing if previous.fullmatch(p))
     )
-    if exists and not may_replace:
+    # A source config resolves as check_split_files resolved it: through the card's configs, or,
+    # with none, to the one config the Hub then exposes, `default`.
+    read_here = any(
+        name == split and (_pick(configs, cfg) is target if described else cfg in {None, "default"})
+        for cfg, name in read
+    )
+    if exists and not read_here:
         msg = (
             f"split {split!r} already exists in this repo and the save did not read it; "
             "save it under a new split name, or read that split to replace it"

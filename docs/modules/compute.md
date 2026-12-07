@@ -958,8 +958,9 @@ never passes through the control plane. It needs the ``[query]`` extra
   starts (checked before any source is read). A save never overwrites a split
   it did not read: an ``output_split`` that already exists in the output repo
   (in the card's default config, or as Hub-named shards) is replaced only when
-  the save read that split from that repo, as in "filter ``train``, save it as
-  the new ``train``". A sealed split name is the control plane's to refuse as an
+  the save read that split from that repo THROUGH that config, as in "filter
+  ``train``, save it as the new ``train``"; reading ``train`` of another config
+  (``raw``, say) grants nothing. A sealed split name is the control plane's to refuse as an
   output too.
 - ``row_cap``: default 100,000,000. At most one row past it is written, and a
   larger result is refused, never cut.

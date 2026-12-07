@@ -172,7 +172,7 @@ class TestMergeCard:
             ["data/train-00000-of-00001.parquet"],
             ["data/train-00000-of-00001.parquet", "saves/train/query.sql"],
             "\n# New\n",
-            may_replace=False,
+            read=[],
         )
         assert _meta(merged.text)["configs"] == [
             {
@@ -193,7 +193,7 @@ class TestMergeCard:
             ["data/train-00000-of-00001.parquet"],
             ["data/train-00000-of-00001.parquet"],
             "",
-            may_replace=True,
+            read=[(None, "train")],
         )
         assert _meta(merged.text)["configs"][0]["data_files"] == [
             {"split": "train", "path": ["data/train-00000-of-00001.parquet"]}
@@ -224,7 +224,7 @@ class TestMergeCard:
             ["data/urgent-00000-of-00001.parquet"],
             ["data/urgent-00000-of-00001.parquet"],
             "ignored",
-            may_replace=True,
+            read=[(None, "urgent")],
         )
         meta = _meta(merged.text)
         assert meta["license"] == "mit"
@@ -253,7 +253,7 @@ class TestMergeCard:
                 ["data/urgent-00000-of-00001.parquet"],
                 ["data/urgent-00000-of-00001.parquet", "saves/urgent/query.sql"],
                 "",
-                may_replace=False,
+                read=[],
             )
 
     def test_another_config_reading_the_saves_files_is_refused(self) -> None:
@@ -273,7 +273,7 @@ class TestMergeCard:
                 ["data/urgent-00000-of-00001.parquet"],
                 ["data/urgent-00000-of-00001.parquet"],
                 "",
-                may_replace=False,
+                read=[],
             )
 
     def test_undescribed_data_files_are_refused(self) -> None:
@@ -285,7 +285,7 @@ class TestMergeCard:
                 ["data/u.parquet"],
                 ["data/u.parquet"],
                 "",
-                may_replace=False,
+                read=[],
             )
         with pytest.raises(CardError, match="does not describe"):
             merge_card(
@@ -295,7 +295,7 @@ class TestMergeCard:
                 ["data/u.parquet"],
                 ["data/u.parquet"],
                 "",
-                may_replace=False,
+                read=[],
             )
 
     def test_an_existing_split_the_save_did_not_read_is_never_overwritten(self) -> None:
@@ -310,9 +310,34 @@ class TestMergeCard:
         )
         for card, existing in ((None, as_files), (as_card, [])):
             with pytest.raises(CardError, match="did not read it"):
-                merge_card(card, existing, "test", shards, shards, "", may_replace=False)
-            merged = merge_card(card, existing, "test", shards, shards, "", may_replace=True)
+                merge_card(card, existing, "test", shards, shards, "", read=[])
+            merged = merge_card(card, existing, "test", shards, shards, "", read=[(None, "test")])
             assert _meta(merged.text)["configs"][0]["data_files"][-1]["path"] == shards
+
+    def test_reading_a_split_through_another_config_grants_nothing(self) -> None:
+        card = _card(
+            {
+                "configs": [
+                    {
+                        "config_name": "default",
+                        "data_files": [{"split": "train", "path": "data/train-*.parquet"}],
+                    },
+                    {"config_name": "raw", "data_files": [{"split": "train", "path": "raw/*"}]},
+                ]
+            }
+        )
+        existing = ["data/train-00000-of-00001.parquet", "raw/a.parquet"]
+        shards = ["data/train-00000-of-00002.parquet", "data/train-00001-of-00002.parquet"]
+        with pytest.raises(CardError, match="did not read it"):
+            merge_card(card, existing, "train", shards, shards, "", read=[("raw", "train")])
+        for read in ([(None, "train")], [("default", "train")]):
+            merged = merge_card(card, existing, "train", shards, shards, "", read=read)
+            assert merged.config == "default"
+        # With no configs in the card the Hub exposes only `default`: a named config grants nothing.
+        hub_named = ["data/train-00000-of-00001.parquet"]
+        with pytest.raises(CardError, match="did not read it"):
+            merge_card(None, hub_named, "train", shards, shards, "", read=[("raw", "train")])
+        merge_card(None, hub_named, "train", shards, shards, "", read=[("default", "train")])
 
     def test_a_config_listing_a_file_the_save_deletes_is_refused(self) -> None:
         card = _card(
@@ -334,7 +359,7 @@ class TestMergeCard:
         existing = ["data/clean-00000-of-00002.parquet", "data/clean-00001-of-00002.parquet"]
         shards = ["data/clean-00000-of-00001.parquet"]
         with pytest.raises(CardError, match="writes or deletes"):
-            merge_card(card, existing, "clean", shards, shards, "", may_replace=True)
+            merge_card(card, existing, "clean", shards, shards, "", read=[(None, "clean")])
 
     def test_the_split_lands_in_the_default_config_and_says_which(self) -> None:
         card = _card(
@@ -349,17 +374,13 @@ class TestMergeCard:
                 ]
             }
         )
-        merged = merge_card(
-            card, [], "new", ["data/n.parquet"], ["data/n.parquet"], "", may_replace=False
-        )
+        merged = merge_card(card, [], "new", ["data/n.parquet"], ["data/n.parquet"], "", read=[])
         assert merged.config == "main"
         assert _meta(merged.text)["configs"][1]["data_files"][-1] == {
             "split": "new",
             "path": ["data/n.parquet"],
         }
-        fresh = merge_card(
-            None, [], "new", ["data/n.parquet"], ["data/n.parquet"], "", may_replace=False
-        )
+        fresh = merge_card(None, [], "new", ["data/n.parquet"], ["data/n.parquet"], "", read=[])
         assert fresh.config == "default"
 
     def test_earlier_saves_are_provenance_not_data(self) -> None:
@@ -370,7 +391,7 @@ class TestMergeCard:
             ["data/urgent-00000-of-00001.parquet"],
             ["data/urgent-00000-of-00001.parquet"],
             "",
-            may_replace=False,
+            read=[],
         )
         assert _meta(merged.text)["configs"][0]["data_files"] == [
             {"split": "urgent", "path": ["data/urgent-00000-of-00001.parquet"]}

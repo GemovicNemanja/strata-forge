@@ -545,6 +545,31 @@ async def test_a_split_that_was_read_may_be_saved_as_its_new_version(
     ]
 
 
+async def test_a_split_read_through_another_config_does_not_replace_the_default_one(
+    monkeypatch: pytest.MonkeyPatch, run: dict[str, Any]
+) -> None:
+    before = dict(_Hub.repos["org/tickets"]["history"][_SHA])
+    before["raw/a.parquet"] = before["data/train-00000-of-00002.parquet"]
+    before["README.md"] = (
+        b"---\nconfigs:\n- config_name: default\n  data_files:\n  - split: train\n"
+        b"    path: data/train-*.parquet\n- config_name: raw\n  data_files:\n  - split: train\n"
+        b"    path: raw/*.parquet\n---\n"
+    )
+    _Hub.add("org/tickets", _SHA, before)
+    spec = _spec(
+        "SELECT * FROM tickets",
+        sources=[_source("tickets", config="raw", files=["raw/a.parquet"])],
+        output_repo_id="org/tickets",
+        output_split="train",
+    )
+    _launch(monkeypatch, run, spec)
+    assert await ds.main() == 1
+    assert "did not read it" in _error(run)
+    assert not _called("commit_staged")
+    after = _Hub.head_files("org/tickets")
+    assert after["data/train-00000-of-00002.parquet"] == before["data/train-00000-of-00002.parquet"]
+
+
 async def test_an_existing_split_the_save_did_not_read_is_not_overwritten(
     monkeypatch: pytest.MonkeyPatch, run: dict[str, Any]
 ) -> None:
