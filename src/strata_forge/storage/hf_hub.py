@@ -59,7 +59,9 @@ class StagedFile:
 
     ``upload_mode`` is how the Hub stores it (``lfs`` or ``regular``); ``git_oid`` is the git
     object id of a ``regular`` file's content (the content the commit carries); ``ignored`` is set
-    when the repo's ``.gitignore`` excludes the path. ``addition`` is the Hub library's operation.
+    when the repo's ``.gitignore`` excludes the path; ``remote_oid`` is what the Hub reported the
+    branch head holding at that path (the LFS SHA-256 or the git object id), ``None`` when it holds
+    nothing there. ``addition`` is the Hub library's operation.
     """
 
     path_in_repo: str
@@ -68,7 +70,15 @@ class StagedFile:
     upload_mode: str | None
     ignored: bool
     git_oid: str | None
+    remote_oid: str | None
     addition: Any
+
+    @property
+    def unchanged(self) -> bool:
+        """Whether the branch head already holds exactly this content at this path: the case the
+        Hub library leaves out of a commit, making no commit at all when every file is so."""
+        local = self.sha256 if self.upload_mode == "lfs" else self.git_oid
+        return self.remote_oid is not None and self.remote_oid == local
 
 
 @dataclass(frozen=True)
@@ -439,6 +449,7 @@ class HFHubClient:
                 raise ValueError(msg)
             addition.path_or_fileobj = content
             git_oid = git_blob_oid(content)
+        remote: Any = getattr(addition, "_remote_oid", None)
         return StagedFile(
             path_in_repo=path_in_repo,
             size=size,
@@ -446,6 +457,7 @@ class HFHubClient:
             upload_mode=mode if isinstance(mode, str) else None,
             ignored=bool(getattr(addition, "_should_ignore", False)),
             git_oid=git_oid,
+            remote_oid=remote if isinstance(remote, str) and remote else None,
             addition=addition,
         )
 

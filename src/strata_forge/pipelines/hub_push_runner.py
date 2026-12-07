@@ -16,30 +16,32 @@ of it.
    regular file inside the folder with a single link (a symlink whose target leaves the folder, a
    hard link, a FIFO or a directory is refused) and the size and modification time the control
    plane recorded. Any difference refuses the push before a byte is uploaded, naming the files.
-2. **What may be pushed.** No path may look like a secret (``.env*``, ``.ssh/``, ``.netrc``,
-   ``*.pem``, ``id_*``, ``.git/``). No file in a pickle-capable format is pushed, by name
-   (``PICKLE_WEIGHT_PATTERNS``) or by content (a leading pickle opcode, or a ZIP holding a ``.pkl``
-   member). In a ``model`` push the only weight format is safetensors (``MODEL_WEIGHT_SUFFIXES``
-   names the others, all refused), and every ``.safetensors`` file's header must parse.
+   Each file's inode change time is recorded too, and every later re-check holds to it.
+2. **What may be pushed.** No path may look like a secret (a ``.env`` or ``.env.*`` segment,
+   ``.ssh/``, ``.git/``, ``.netrc``, ``*.pem``, an SSH key file). No file in a pickle-capable format
+   is pushed, by name (``PICKLE_WEIGHT_PATTERNS``) or by content (a protocol 2+ pickle opcode, or a
+   ZIP holding a ``.pkl`` member). In a ``model`` push the only weight format is safetensors
+   (``MODEL_WEIGHT_SUFFIXES`` names the others, all refused), and every ``.safetensors`` header
+   must parse.
 3. **Each file is staged without a commit** (:meth:`HFHubClient.stage_file`), one at a time, with a
    ``step`` event as it starts (``file_state`` 1, pushing) and as it is staged (``file_state`` 2,
    pushed); a file with no event yet is waiting. A file the repo's ``.gitignore`` excludes is
    refused rather than silently left out. A small file the commit carries inline is read once,
    checked against its hash and committed from those bytes. Each staged file is checked again
    after its upload, and every file and the destination's visibility once more before the commit.
-4. **One commit at the end** (:meth:`HFHubClient.commit_staged`). The head is read first: with a
-   ``parent_commit``, a head that moved is refused unless it already holds exactly these files
-   (an earlier attempt's commit, which this attempt then verifies). Before the request, the receipt
-   records ``outcome`` ``commit_requested``, so a job killed while it is in flight reads as unknown,
-   never as "nothing committed". After it, every file is checked at the commit (size, and the LFS
-   SHA-256 or git object id) before the outcome is recorded: ``committed`` (the ``end`` event's
-   message is ``repo@commit``) or ``already_present`` (the Hub made no commit because the head
-   already held these files; the message says so and names that head).
+4. **One commit at the end** (:meth:`HFHubClient.commit_staged`). The head is read first. When the
+   head already holds exactly these files (the Hub reported them unchanged, or with a
+   ``parent_commit`` the head moved), no commit is requested: ``already_present``. A moved head that
+   does not hold them is refused. Before the request the receipt records ``commit_requested``, so a
+   job killed while it is in flight reads as unknown, never as "nothing committed"; once answered
+   it records the commit (``committed_unchecked``), then checks every file at it (size, and the LFS
+   SHA-256 or git object id): ``committed`` (the ``end`` message is ``repo@commit``), or
+   ``committed_unverified`` with the paths that differ, which fails the run.
 
 A push that stops or fails before the commit request commits nothing, and says so. Re-running the
 same spec resumes, since content the Hub already holds is not uploaded again, and it verifies an
-earlier attempt whose outcome was unknown. A stop that arrives while the commit request is in
-flight cannot recall it: the runner waits for the answer and reports it.
+earlier attempt whose outcome was unknown. A stop from the commit request on cannot recall the
+commit: the runner waits for the request and its check, and reports them.
 """
 
 from __future__ import annotations
@@ -78,6 +80,8 @@ from strata_forge.storage import HFHubClient
 from strata_forge.training.progress import JsonlProgressWriter, ProgressEvent
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine
+
     from strata_forge.core.redact import Redactor
     from strata_forge.pipelines._common import PhaseSink, RunSecrets
     from strata_forge.storage import RemoteFile, StagedFile
@@ -169,6 +173,8 @@ _SYSTEM_DIRS = (
     "/usr",
     "/var",
 )
+# The names of SSH key files (with their ``.pub`` halves), refused as a path's last segment.
+_SSH_KEY_PREFIXES = ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")
 # Directories a push folder may never be inside.
 _NEVER_INSIDE = ("/boot", "/dev", "/etc", "/proc", "/sys")
 
@@ -194,12 +200,12 @@ def path_problem(path: str) -> str | None:
     name = lowered[-1]
     if (
         ".ssh" in lowered
-        or any(part.startswith(".env") for part in lowered)
+        or any(part == ".env" or part.startswith(".env.") for part in lowered)
         or name == ".netrc"
         or name.endswith(".pem")
-        or name.startswith("id_")
+        or name.startswith(_SSH_KEY_PREFIXES)
     ):
-        return "a path looks like a credential (.env*, .ssh/, .netrc, *.pem, id_*)"
+        return "a path looks like a credential (.env, .env.*, .ssh/, .netrc, *.pem, an SSH key)"
     return None
 
 
@@ -207,15 +213,19 @@ def _inside(path: str, directory: str) -> bool:
     return os.path.commonpath([path, directory]) == directory
 
 
-def folder_problem(folder: str, home: str) -> str | None:
+def folder_problem(folder: str, home: str | None) -> str | None:
     """Why the real path ``folder`` may not be pushed from, or ``None`` when it may.
 
-    ``home`` is the real path of the home directory of the account the runner runs as.
+    ``home`` is the real path of the home directory of the account the runner runs as, or
+    ``None`` when it cannot be determined; the root and the system directories are refused
+    either way.
     """
     if folder == "/":
         return "the folder is the file system root"
     # ``home`` arrives as a real path; the system directories are resolved here.
-    protected = [(home, home)] + [(d, os.path.realpath(d)) for d in _SYSTEM_DIRS]
+    protected = [(d, os.path.realpath(d)) for d in _SYSTEM_DIRS]
+    if home is not None:
+        protected.insert(0, (home, home))
     for directory, real in protected:
         if _inside(real, folder):
             return f"the folder is {directory} or one of its ancestors"
@@ -309,6 +319,9 @@ class _Local:
     real: str
     size: int
     mtime_ns: int
+    # The inode change time, which every write and every timestamp reset moves: it is what tells
+    # a same-size rewrite with its modification time put back from the file that was checked.
+    ctime_ns: int
     device: int
     inode: int
 
@@ -372,6 +385,7 @@ def _locate(root: str, expected: ExpectedFile) -> _Local | None:
         real=real,
         size=info.st_size,
         mtime_ns=info.st_mtime_ns,
+        ctime_ns=info.st_ctime_ns,
         device=info.st_dev,
         inode=info.st_ino,
     )
@@ -424,11 +438,20 @@ def _safetensors_problem(handle: Any, head: bytes, size: int) -> str | None:
     return None
 
 
+def _home() -> str | None:
+    """The real path of this account's home directory, or ``None`` when it cannot be determined
+    (no ``HOME`` and no password entry)."""
+    try:
+        return os.path.realpath(Path.home())
+    except RuntimeError, KeyError, OSError:
+        return None
+
+
 def _check_folder(spec: HubPushSpec) -> list[_Local]:
     """Every expected file as it is now; refuses the push when the folder may not be pushed from,
     when any file drifted, or when any file's content may not be pushed."""
     folder = os.path.realpath(spec.folder)
-    problem = folder_problem(folder, os.path.realpath(Path.home()))
+    problem = folder_problem(folder, _home())
     if problem is not None:
         msg = f"refusing to push from {spec.folder}: {problem}"
         raise RunError(msg)
@@ -459,15 +482,19 @@ def _check_folder(spec: HubPushSpec) -> list[_Local]:
 
 
 def _unchanged(folder: str, local: _Local) -> bool:
-    """Whether ``local`` is still the same file it was when checked (same inode, size and mtime)."""
+    """Whether ``local`` is still the same file it was when checked: the same inode, size,
+    modification time and inode change time. The change time is what catches a rewrite that kept
+    the size and put the modification time back, which the Hub could not catch for a large file:
+    it records the hash the push declared, not one of the bytes it received."""
     now = _locate(
         os.path.realpath(folder),
         ExpectedFile(path=local.path, size=local.size, mtime_ns=local.mtime_ns),
     )
-    return now is not None and (now.real, now.device, now.inode) == (
+    return now is not None and (now.real, now.device, now.inode, now.ctime_ns) == (
         local.real,
         local.device,
         local.inode,
+        local.ctime_ns,
     )
 
 
@@ -539,20 +566,15 @@ def _file_event(
     )
 
 
-async def _commit(
-    hub: HFHubClient, spec: HubPushSpec, staged: list[StagedFile], phase: PhaseSink
-) -> tuple[str, bool]:
-    """Make the one commit. A stop that arrives while it is in flight waits for its answer: the
-    request cannot be recalled, and a commit made must be reported, not hidden behind a cancel."""
-    call = asyncio.ensure_future(
-        hub.commit_staged(
-            staged,
-            spec.repo_id,
-            repo_type=spec.repo_type,
-            commit_message=spec.commit_message,
-            parent_commit=spec.parent_commit,
-        )
-    )
+async def _through_a_stop[T](
+    work: Coroutine[Any, Any, T], phase: PhaseSink, what: str
+) -> tuple[T, bool]:
+    """Run ``work`` to its end even when a stop arrives, and say whether one did.
+
+    Used from the commit request on: the request cannot be recalled once sent, so a commit made
+    must be reported and verified, not hidden behind a cancelled run.
+    """
+    call = asyncio.ensure_future(work)
     stopped = False
     task = asyncio.current_task()
     while True:
@@ -562,10 +584,7 @@ async def _commit(
             if call.cancelled():  # pragma: no cover — only this function holds the call
                 raise
             if not stopped:
-                phase(
-                    "A stop arrived while the commit was being made; waiting for its answer",
-                    stage="push",
-                )
+                phase(f"A stop arrived while {what}; waiting for its answer", stage="push")
             stopped = True
             if task is not None:
                 task.uncancel()
@@ -684,7 +703,14 @@ async def _execute(
     try:
         head = await hub.head_commit(spec.repo_id, repo_type=spec.repo_type)
         moved = spec.parent_commit is not None and head != spec.parent_commit
-        already = moved and head is not None and not await _mismatched(hub, spec, head, staged)
+        # The Hub reported the head holding every file already (the case it would make no commit
+        # for), or the head moved: either way, read what the head holds before deciding.
+        present = all(one.unchanged for one in staged)
+        already = (
+            (present or moved)
+            and head is not None
+            and not await _mismatched(hub, spec, head, staged)
+        )
     except Exception as exc:
         msg = (
             f"stopped at {total} of {total} bytes, nothing was committed: the repo's head could "
@@ -698,34 +724,60 @@ async def _execute(
             "files; someone else committed to it"
         )
         raise RunError(msg, metrics=_bytes(total, total))
-    stopped = False
-    if already:
-        answer: str | None = head
-    else:
-        # Written before the request: a job killed while it is in flight leaves this, so its
-        # outcome reads as unknown rather than as nothing committed.
-        _write_receipt(receipt | {"outcome": "commit_requested", "committed": None})
-        emit(
-            writer,
-            ProgressEvent(
-                kind="phase",
-                stage="push",
-                message=(
-                    "Committing; if this run ends without an answer the outcome is unknown, "
-                    "and re-running the push verifies the repo"
-                )[:MAX_PHASE_CHARS],
-                metrics={"commit_requested": 1.0},
-            ),
+    if present and not already:
+        msg = (
+            f"stopped at {total} of {total} bytes, nothing was committed: the Hub reported the "
+            f"head holding these files, but the head {head} does not hold them as staged"
         )
-        try:
-            async with ticking_phase(phase, f"Committing {count} file(s)", stage="push"):
-                answer, stopped = await _commit(hub, spec, staged, phase)
-        except Exception as exc:
-            msg = (
-                f"all {total} bytes were uploaded and the commit's outcome is unknown "
-                f"({_detail(redactor, exc)}); re-running the push verifies the repo"
+        raise RunError(msg, metrics=_bytes(total, total))
+    if already and head is not None:
+        # Decided here, never inferred from a commit answer: no commit request is made.
+        _write_receipt(
+            receipt
+            | {
+                "outcome": "already_present",
+                "committed": False,
+                "commit_sha": None,
+                "present_at": head,
+                "stop_requested": False,
+            }
+        )
+        _end(writer, count, total, f"already present: {spec.repo_id}@{head}", committed=False)
+        return spec.repo_id
+    # Written before the request: a job killed while it is in flight leaves this, so its outcome
+    # reads as unknown rather than as nothing committed.
+    _write_receipt(receipt | {"outcome": "commit_requested", "committed": None})
+    emit(
+        writer,
+        ProgressEvent(
+            kind="phase",
+            stage="push",
+            message=(
+                "Committing; if this run ends without an answer the outcome is unknown, "
+                "and re-running the push verifies the repo"
+            )[:MAX_PHASE_CHARS],
+            metrics={"commit_requested": 1.0},
+        ),
+    )
+    try:
+        async with ticking_phase(phase, f"Committing {count} file(s)", stage="push"):
+            answer, stopped = await _through_a_stop(
+                hub.commit_staged(
+                    staged,
+                    spec.repo_id,
+                    repo_type=spec.repo_type,
+                    commit_message=spec.commit_message,
+                    parent_commit=spec.parent_commit,
+                ),
+                phase,
+                "the commit was being made",
             )
-            raise RunError(msg, metrics=_bytes(total, total)) from None
+    except Exception as exc:
+        msg = (
+            f"all {total} bytes were uploaded and the commit's outcome is unknown "
+            f"({_detail(redactor, exc)}); re-running the push verifies the repo"
+        )
+        raise RunError(msg, metrics=_bytes(total, total)) from None
     commit = commit_oid(answer)
     if commit is None:
         msg = (
@@ -733,34 +785,43 @@ async def _execute(
             "re-running the push verifies the repo"
         )
         raise RunError(msg, metrics=_bytes(total, total))
-    committed = not already and commit != head
+    made = receipt | {"committed": True, "commit_sha": commit, "present_at": commit}
+    # The commit exists from here on: record it before checking it, so nothing after this point
+    # (a stop, a failed check) can leave it reading as unknown or as nothing committed.
+    _write_receipt(made | {"outcome": "committed_unchecked", "stop_requested": stopped})
     try:
-        wrong = await _mismatched(hub, spec, commit, staged)
+        async with ticking_phase(phase, f"Checking the commit {commit[:12]}", stage="push"):
+            wrong, stopped_checking = await _through_a_stop(
+                _mismatched(hub, spec, commit, staged), phase, "the commit was being checked"
+            )
+        stopped = stopped or stopped_checking
     except Exception as exc:
+        _write_receipt(
+            made | {"outcome": "committed_unverified", "differing": None, "stop_requested": stopped}
+        )
         msg = (
-            f"the commit {commit} could not be verified ({_detail(redactor, exc)}); re-running "
-            "the push verifies the repo"
+            f"the commit {commit} was made but could not be checked ({_detail(redactor, exc)}); "
+            "it must not be registered until it is"
         )
         raise RunError(msg, metrics=_bytes(total, total)) from None
     if wrong:
+        _write_receipt(
+            made
+            | {"outcome": "committed_unverified", "differing": wrong, "stop_requested": stopped}
+        )
         msg = (
-            f"the repo at {commit} does not hold {len(wrong)} pushed file(s) as staged "
-            f"({_named(wrong)})"
+            f"the commit {commit} was made, but it does not hold {len(wrong)} pushed file(s) as "
+            f"staged ({_named(wrong)}); it must not be registered"
         )
         raise RunError(msg, metrics=_bytes(total, total))
-    _write_receipt(
-        receipt
-        | {
-            "outcome": "committed" if committed else "already_present",
-            "committed": committed,
-            # This push's commit only when it made one; otherwise the head that already held the
-            # files, which is not this push's commit.
-            "commit_sha": commit if committed else None,
-            "present_at": commit,
-            "stop_requested": stopped,
-        }
-    )
-    target = f"{spec.repo_id}@{commit}"
+    _write_receipt(made | {"outcome": "committed", "stop_requested": stopped})
+    _end(writer, count, total, f"{spec.repo_id}@{commit}", committed=True)
+    return spec.repo_id
+
+
+def _end(
+    writer: JsonlProgressWriter | None, count: int, total: int, message: str, *, committed: bool
+) -> None:
     emit(
         writer,
         ProgressEvent(
@@ -770,10 +831,9 @@ async def _execute(
             total_steps=count,
             metrics={"files": float(count), "committed": 1.0 if committed else 0.0}
             | _bytes(total, total),
-            message=target if committed else f"already present: {target}",
+            message=message,
         ),
     )
-    return spec.repo_id
 
 
 async def main() -> int:

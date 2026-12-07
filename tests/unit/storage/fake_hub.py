@@ -100,6 +100,8 @@ class Hub:
         self.on_preupload: Callable[[Addition], None] | None = None
         self.on_commit: Callable[[dict[str, Any]], None] | None = None
         self.after_commit: Callable[[str], Any] | None = None
+        self.on_paths_info: Callable[[str], None] | None = None
+        self.create_commit_calls = 0
         self.info_error: Exception | None = None
         self.commits: list[str] = []
 
@@ -178,6 +180,7 @@ class Api:
                 addition.path_or_fileobj = b""
 
     def create_commit(self, **kwargs: Any) -> Any:
+        self.hub.create_commit_calls += 1
         if self.hub.on_commit is not None:
             self.hub.on_commit(kwargs)
         operations: list[Addition] = kwargs["operations"]
@@ -218,6 +221,8 @@ class Api:
         return types.SimpleNamespace(oid=oid)
 
     def get_paths_info(self, **kwargs: Any) -> list[Any]:
+        if self.hub.on_paths_info is not None:
+            self.hub.on_paths_info(kwargs["revision"])
         tree = self.hub.trees[kwargs["revision"]]
         out: list[Any] = []
         for path in kwargs["paths"]:

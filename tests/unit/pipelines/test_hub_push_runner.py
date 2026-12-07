@@ -27,6 +27,10 @@ _TOKEN = "hf_secretwritetoken1234567890"
 _CREATED = fake_hub.CREATED
 
 
+class _Killed(BaseException):
+    """Stands in for the process being killed: no ``except Exception`` catches it."""
+
+
 def _safetensors(fill: bytes, n: int) -> bytes:
     header = json.dumps(
         {"w": {"dtype": "U8", "shape": [n], "data_offsets": [0, n]}}, separators=(",", ":")
@@ -102,6 +106,10 @@ def _launch(
     progress.unlink(missing_ok=True)
     _secrets(monkeypatch, progress.parent, token)
     return progress
+
+
+def _real(path: str) -> str:
+    return os.path.realpath(path)
 
 
 def _events(progress: Path) -> list[dict[str, Any]]:
@@ -308,6 +316,22 @@ async def test_home_or_an_ancestor_of_it_is_never_a_push_folder(
         assert "or one of its ancestors" in _error(progress)
 
 
+async def test_an_unknown_home_still_refuses_the_root_and_system_folders(
+    monkeypatch: pytest.MonkeyPatch, hub: fake_hub.Hub, folder: Path
+) -> None:
+    def _no_home() -> Path:
+        msg = "Could not determine home directory."
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr("pathlib.Path.home", _no_home)
+    _launch(monkeypatch, _spec(folder))
+    assert await hp.main() == 0
+    progress = _launch(monkeypatch, _spec(folder, folder="/"))
+    assert await hp.main() == 1
+    assert "file system root" in _error(progress)
+    assert hp.folder_problem(_real("/usr"), None) is not None
+
+
 def test_system_directories_are_never_push_folders() -> None:
     home = "/home/runner"
     assert hp.folder_problem("/", home) is not None
@@ -449,8 +473,54 @@ async def test_a_commit_that_does_not_hold_the_staged_files_fails_the_run(
     progress = _launch(monkeypatch, _spec(folder))
     assert await hp.main() == 1
     assert "does not hold 1 pushed file(s)" in _error(progress)
-    assert "model-00002-of-00002.safetensors" in _error(progress)
-    assert _receipt(tmp_path)["outcome"] == "commit_requested"
+    assert "must not be registered" in _error(progress)
+    (commit,) = hub.commits
+    receipt = _receipt(tmp_path)
+    assert receipt["outcome"] == "committed_unverified"
+    assert receipt["commit_sha"] == commit
+    assert receipt["parent_commit"] == _CREATED
+    assert receipt["differing"] == ["model-00002-of-00002.safetensors"]
+
+
+async def test_a_commit_that_cannot_be_checked_is_recorded_as_made_and_unverified(
+    monkeypatch: pytest.MonkeyPatch, hub: fake_hub.Hub, folder: Path, tmp_path: Path
+) -> None:
+    def _down(_revision: str) -> None:
+        msg = "503 Service Unavailable"
+        raise RuntimeError(msg)
+
+    hub.on_paths_info = _down
+    progress = _launch(monkeypatch, _spec(folder))
+    assert await hp.main() == 1
+    (commit,) = hub.commits
+    assert f"the commit {commit} was made but could not be checked" in _error(progress)
+    assert "nothing was committed" not in _error(progress)
+    receipt = _receipt(tmp_path)
+    assert receipt["outcome"] == "committed_unverified"
+    assert receipt["commit_sha"] == commit
+    assert receipt["differing"] is None
+
+
+async def test_a_stop_during_the_commit_check_still_reports_the_commit(
+    monkeypatch: pytest.MonkeyPatch, hub: fake_hub.Hub, folder: Path, tmp_path: Path
+) -> None:
+    loop = asyncio.get_running_loop()
+    progress = _launch(monkeypatch, _spec(folder))
+    task = asyncio.ensure_future(hp.main())
+
+    def _stop(_revision: str) -> None:
+        loop.call_soon_threadsafe(task.cancel)
+
+    hub.on_paths_info = _stop
+    assert await task == 0
+    (commit,) = hub.commits
+    end = _events(progress)[-1]
+    assert end["kind"] == "end"
+    assert end["message"] == f"atlas-ai/triage-router@{commit}"
+    receipt = _receipt(tmp_path)
+    assert receipt["outcome"] == "committed"
+    assert receipt["commit_sha"] == commit
+    assert receipt["stop_requested"] is True
 
 
 async def test_a_small_file_rewritten_after_the_last_check_commits_the_checked_bytes(
@@ -511,6 +581,45 @@ async def test_a_file_changed_during_its_own_upload_is_refused(
     assert hub.commits == []
 
 
+async def test_a_job_that_dies_during_the_commit_check_leaves_the_commit_recorded(
+    monkeypatch: pytest.MonkeyPatch, hub: fake_hub.Hub, folder: Path, tmp_path: Path
+) -> None:
+    def _die(_revision: str) -> None:
+        # The process ending where it stands (a SIGKILL after the grace period): nothing the
+        # runner catches, so no handler of its runs.
+        raise _Killed
+
+    hub.on_paths_info = _die
+    _launch(monkeypatch, _spec(folder))
+    with pytest.raises(_Killed):
+        await hp.main()
+    (commit,) = hub.commits
+    receipt = _receipt(tmp_path)
+    assert receipt["outcome"] == "committed_unchecked"
+    assert receipt["commit_sha"] == commit
+
+
+async def test_a_rewrite_that_keeps_size_and_mtime_is_caught(
+    monkeypatch: pytest.MonkeyPatch, hub: fake_hub.Hub, folder: Path
+) -> None:
+    shard = folder / "model-00001-of-00002.safetensors"
+    original = shard.read_bytes()
+
+    def _swap(addition: Any) -> None:
+        # Rewritten between the hash and the upload, same size, modification time put back: the
+        # Hub records the hash the push declared, so only the inode change time can tell.
+        if addition.path_in_repo == shard.name:
+            info = shard.stat()
+            shard.write_bytes(original[:-1] + b"\xff")
+            os.utime(shard, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+    hub.on_preupload = _swap
+    progress = _launch(monkeypatch, _spec(folder))
+    assert await hp.main() == 1
+    assert "changed while it was being pushed" in _error(progress)
+    assert hub.commits == []
+
+
 async def test_a_file_changed_after_its_own_upload_is_caught_before_the_commit(
     monkeypatch: pytest.MonkeyPatch, hub: fake_hub.Hub, folder: Path
 ) -> None:
@@ -546,9 +655,12 @@ async def test_an_unchanged_push_is_already_present_not_a_new_commit(
     _launch(monkeypatch, spec)
     assert await hp.main() == 0
     (first,) = hub.commits
+    calls = hub.create_commit_calls
     progress = _launch(monkeypatch, spec)
     assert await hp.main() == 0
-    assert hub.commits == [first]  # the Hub made no second commit
+    assert hub.commits == [first]
+    # Decided before any commit request, not inferred from the Hub's no-op answer.
+    assert hub.create_commit_calls == calls
     end = _events(progress)[-1]
     assert end["message"] == f"already present: atlas-ai/triage-router@{first}"
     assert end["metrics"]["committed"] == 0.0
@@ -715,10 +827,14 @@ async def test_a_missing_folder_is_named(
         ("sub/.GIT/hooks", ".git"),
         (".env", "credential"),
         ("config/.env.production", "credential"),
+        (".env.local/x", "credential"),
         (".ssh/known_hosts", "credential"),
         ("home/.netrc", "credential"),
         ("certs/server.PEM", "credential"),
         ("id_ed25519", "credential"),
+        ("keys/id_rsa.pub", "credential"),
+        ("id_ecdsa_sk", "credential"),
+        ("id_dsa", "credential"),
     ],
 )
 def test_unsafe_or_secret_shaped_paths_are_refused(path: str, problem: str) -> None:
@@ -727,9 +843,36 @@ def test_unsafe_or_secret_shaped_paths_are_refused(path: str, problem: str) -> N
     assert problem in found
 
 
-def test_safe_relative_paths_pass() -> None:
-    for path in ("config.json", "tokenizer/tokenizer.json", "a/b/c.safetensors", ".gitattributes"):
-        assert hp.path_problem(path) is None
+@pytest.mark.parametrize(
+    "path",
+    [
+        "config.json",
+        "tokenizer/tokenizer.json",
+        "a/b/c.safetensors",
+        ".gitattributes",
+        "id_to_label.json",
+        "tokenizer/id_map.txt",
+        "assets/.envelope.png",
+        ".environment/notes.md",
+    ],
+)
+def test_safe_relative_paths_pass(path: str) -> None:
+    assert hp.path_problem(path) is None
+
+
+async def test_model_files_that_only_resemble_secrets_are_pushed(
+    monkeypatch: pytest.MonkeyPatch, hub: fake_hub.Hub, folder: Path
+) -> None:
+    names = ("id_to_label.json", "tokenizer/id_map.txt", "assets/.envelope.png")
+    (folder / "assets").mkdir()
+    for name in names:
+        (folder / name).write_text("{}")
+    spec = _spec(folder)
+    spec["expected"] = [*spec["expected"], *_manifest(folder, *names)]
+    _launch(monkeypatch, spec)
+    assert await hp.main() == 0
+    for name in names:
+        assert hub.committed(name) == b"{}"
 
 
 @pytest.mark.parametrize(
