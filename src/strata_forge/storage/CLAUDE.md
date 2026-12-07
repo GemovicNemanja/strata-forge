@@ -16,8 +16,10 @@ push-pull semantics on the HuggingFace Hub.
 - :data:`FileInfo` — per-entry metadata type alias.
 - :class:`HFHubClient` — async wrapper over
   ``huggingface_hub.HfApi``. Repo lifecycle (create / delete /
-  list), single-file ops, whole-repo snapshots, convenience
-  push/pull wrappers for both models and datasets.
+  list), single-file ops, whole-repo snapshots, one-commit pushes
+  of exactly the files named (staged one file at a time with
+  ``stage_file`` + ``commit_staged``, or ``upload_files``),
+  convenience push/pull wrappers for both models and datasets.
 - :data:`RepoType` — ``"model"`` / ``"dataset"`` / ``"space"``
   Literal alias.
 
@@ -81,7 +83,10 @@ a shape we can't make sense of), or :class:`NotImplementedError`
   hf_hub 92 %).
 - Both clients are unit-tested against ``sys.modules``-injected
   fakes (``_FakeFilesystem``, ``_FakeApi``) — no real fsspec or
-  hf_hub imports in the test suite.
+  hf_hub imports in the test suite. ``tests/unit/storage/fake_hub.py``
+  models what the Hub library does on a push (upload modes,
+  ``.gitignore``, dedupe, the no-op commit, paths info) for the
+  staged-commit and push-runner tests.
 
 ## Gotchas
 

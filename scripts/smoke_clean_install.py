@@ -58,6 +58,7 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
@@ -1689,6 +1690,67 @@ def check_recipe() -> None:
             raise SmokeError(msg)
 
 
+def check_hub_push() -> None:
+    """The installed Hub library stages and commits as the push runner relies on.
+
+    The runner tests fake ``huggingface_hub`` (``tests/unit/storage/fake_hub.py``); this holds
+    the real library to what that fake models: a ``CommitOperationAdd`` hashes its file when it is
+    made and carries the private state the Hub sets on it (``_upload_mode``, ``_should_ignore``,
+    ``_remote_oid``) and ``b64content``, which a regular file's commit reads; the four calls the
+    client makes take the keywords it passes; and the client's git object id is the library's.
+    """
+    from huggingface_hub import CommitOperationAdd, HfApi
+    from huggingface_hub.utils.sha import git_hash
+
+    from strata_forge.pipelines import hub_push_runner
+    from strata_forge.storage.hf_hub import git_blob_oid
+
+    header = b'{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}'
+    content = len(header).to_bytes(8, "little") + header + b"\x00" * 4
+    with tempfile.TemporaryDirectory() as tmp:
+        weights = Path(tmp) / "model.safetensors"
+        weights.write_bytes(content)
+        info = weights.stat()
+        spec = hub_push_runner.HubPushSpec.model_validate(
+            {
+                "folder": tmp,
+                "repo_id": "me/smoke",
+                "repo_type": "model",
+                "expected": [
+                    {
+                        "path": "model.safetensors",
+                        "size": len(content),
+                        "mtime_ns": info.st_mtime_ns,
+                    }
+                ],
+                "commit_message": "smoke",
+            }
+        )
+        (local,) = hub_push_runner._check_folder(spec)  # pyright: ignore[reportPrivateUsage]
+        addition: Any = CommitOperationAdd(path_in_repo=local.path, path_or_fileobj=local.real)
+        if bytes(addition.upload_info.sha256).hex() != hashlib.sha256(content).hexdigest():
+            msg = "a staged file hashed differently from its content"
+            raise SmokeError(msg)
+        for attribute in ("_upload_mode", "_should_ignore", "_remote_oid", "b64content"):
+            if not hasattr(addition, attribute):
+                msg = f"CommitOperationAdd has no {attribute}"
+                raise SmokeError(msg)
+    if git_blob_oid(content) != git_hash(content):
+        msg = "the client's git object id differs from the library's"
+        raise SmokeError(msg)
+    calls = {
+        "preupload_lfs_files": {"repo_id", "additions", "repo_type"},
+        "create_commit": {"repo_id", "repo_type", "operations", "commit_message", "parent_commit"},
+        "repo_info": {"repo_id", "repo_type"},
+        "get_paths_info": {"repo_id", "paths", "repo_type", "revision"},
+    }
+    for name, keywords in calls.items():
+        missing = keywords - set(inspect.signature(getattr(HfApi, name)).parameters)
+        if missing:
+            msg = f"HfApi.{name} takes no {sorted(missing)}"
+            raise SmokeError(msg)
+
+
 def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
     checks: list[tuple[str, Callable[[], None]]] = [
         ("installed distribution", check_install),
@@ -1705,6 +1767,10 @@ def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
                 check_finetune_case(method, fmt, adapter)
 
             checks.append((f"finetune {method} / {fmt} / {adapter}", case))
+    if "storage" in extras:
+        checks.append(
+            ("a folder push stages and commits as the hub library takes it", check_hub_push)
+        )
     if {"storage", "hf"} <= extras:
         checks.append(("a dataset recipe writes and reads back its Parquet", check_recipe))
     if {"scoring", "storage", "hf"} <= extras:
