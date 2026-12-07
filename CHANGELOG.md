@@ -12,14 +12,19 @@ to `dev`; cutting a release renames that heading to the version and its date (se
 
 - `strata_forge.training.memory`: a run's peak GPU memory estimated from the model's metadata
   (`config.json` plus the safetensors header or the Hub's per-dtype parameter counts; never the
-  weights). `model_shape` reduces the metadata; `estimate_training_memory` breaks a training run
-  into weights, reference weights, adapter, gradients, optimizer states, activations, logits and
-  runtime for the method, adapter (none / LoRA / QLoRA and its rank), precision, batch size,
-  maximum length and gradient checkpointing; `estimate_inference_memory` is the weights alone.
-  Each component carries its arithmetic, each estimate its assumptions, and an input it cannot
-  know (a missing config key, a quantized checkpoint, mixture-of-experts blocks, an unmodelled
-  optimizer) is reported as unknown rather than guessed. `MemoryEstimate.fit` holds it against one
-  device: `weights_exceed_gpu`, `may_not_fit`, `fits` or `unknown`.
+  weights). `model_shape` reduces the metadata, bounded against untrusted values (at most 4,096
+  blocks, dimensions up to 2^20, sizes and totals up to 2^53; past a bound is unknown);
+  `estimate_training_memory` breaks a training run into weights, reference weights, adapter,
+  gradients, optimizer states, activations (including the LoRA adapter path and its dropout),
+  logits (per method, as the locked TRL computes the loss) and runtime for the method, adapter
+  (none / LoRA / QLoRA, rank, dropout, targets), precision as TRL resolves it, batch size, maximum
+  length and activation checkpointing; `estimate_inference_memory` is the weights alone under the
+  engine's stated dtype policy (`vllm_auto` serves a float32 checkpoint at 16 bits). Each
+  component carries its arithmetic, each estimate its assumptions, and an input it cannot know (a
+  missing or out-of-bound config value, a quantized checkpoint, an architecture outside the SDPA
+  allow-list, mixture-of-experts blocks, an unmodelled optimizer or loss, an untruncated
+  `max_length`) is reported as unknown rather than guessed. `MemoryEstimate.fit` holds it against
+  one device: `weights_exceed_gpu`, `may_not_fit`, `fits` or `unknown`.
 - `strata_forge.pipelines.finetune_runner.estimate_spec_memory(spec, shape)`: the same estimate for
   a fine-tuning spec, its settings read from the method config the runner builds from it.
 

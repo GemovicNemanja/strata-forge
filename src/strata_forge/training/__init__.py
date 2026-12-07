@@ -21,7 +21,7 @@ The public surface is:
   :func:`validate_mapping` / :func:`build_training_rows` /
   :func:`sft_text_field` / :class:`DatasetFormatError` — the
   dataset-shape declaration those callers map columns with.
-- :func:`model_shape` / :class:`ModelShape` / :class:`TrainingSetup` /
+- :func:`model_shape` / :class:`ModelShape` / :class:`LinearLayer` / :class:`TrainingSetup` /
   :func:`estimate_training_memory` / :func:`estimate_inference_memory` /
   :class:`MemoryEstimate` / :class:`MemoryComponent` / :class:`MemoryFit`
   -- a run's peak GPU memory, estimated from the model's metadata
@@ -50,6 +50,7 @@ from strata_forge.training.dataset_format import (
 )
 from strata_forge.training.loading import HubToken, model_load_kwargs, tokenizer_load_kwargs
 from strata_forge.training.memory import (
+    LinearLayer,
     MemoryComponent,
     MemoryEstimate,
     MemoryFit,
@@ -110,6 +111,7 @@ __all__ = [
     "HubToken",
     "JsonlProgressWriter",
     "KTOConfig",
+    "LinearLayer",
     "LoRAConfig",
     "MemoryComponent",
     "MemoryEstimate",

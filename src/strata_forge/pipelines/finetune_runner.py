@@ -296,6 +296,7 @@ def estimate_spec_memory(spec: FinetuneSpec, model: ModelShape) -> MemoryEstimat
         method=method.name,
         adapter=spec.adapter,
         lora_r=spec.lora.r,
+        lora_dropout=spec.lora.dropout,
         target_modules=spec.lora.target_modules,
     )
     return estimate_training_memory(model, setup)

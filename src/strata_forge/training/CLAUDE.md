@@ -87,7 +87,7 @@ The module's ``__init__.py`` re-exports:
 - Result types: :class:`SFTRunResult`,
   :class:`PreferenceRunResult`.
 - Type alias: :data:`AnyPreferenceConfig`.
-- Memory estimate: :func:`model_shape`, :class:`ModelShape`,
+- Memory estimate: :func:`model_shape`, :class:`ModelShape`, :class:`LinearLayer`,
   :class:`TrainingSetup`, :func:`estimate_training_memory`,
   :func:`estimate_inference_memory`, :class:`MemoryEstimate`,
   :class:`MemoryComponent`, :class:`MemoryFit`.
@@ -192,8 +192,11 @@ the ``train`` CLI) calls :func:`require_bitsandbytes` first.
 - Changing what a method loads, keeps or puts through the model per
   batch row (a second model, a new dtype, a new sequence layout):
   ``memory.py``'s tables (``_SEQUENCES_PER_ROW``,
-  ``_REFERENCE_METHODS``) follow in the same change, and a new
-  method needs a row there or its activations read as unknown.
+  ``_REFERENCE_METHODS``, the per-method logits bytes) follow in the
+  same change, and a new method needs a row there or its activations
+  read as unknown. Upgrading TRL, transformers or peft past their
+  locked minors means re-reading how they keep logits, cast adapter
+  inputs and resolve ``bf16`` against ``memory.py``'s model.
 
 - Adding a new preference method. This means a ``methods.py``
   entry too — a method the registry does not list cannot be

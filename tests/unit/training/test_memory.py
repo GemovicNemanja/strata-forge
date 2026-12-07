@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from strata_forge.training import preference
+from strata_forge.training import LinearLayer, preference
 from strata_forge.training.memory import (
     _REFERENCE_METHODS,  # pyright: ignore[reportPrivateUsage] - held equal to the runner's set
+    MAX_COUNT,
+    MAX_DIM,
+    MAX_LAYERS,
     MemoryEstimate,
     ModelShape,
     TrainingSetup,
@@ -45,6 +49,18 @@ _TINY_CONFIG: dict[str, Any] = {
     "torch_dtype": "bfloat16",
     "hidden_act": "silu",
 }
+
+# Hand-worked values for the tiny model at 16-bit activations.
+# A block saves 4h residual/norm values plus 2q + 2kv + 4i projection values, 2 bytes each:
+# (32 + 16 + 8 + 64) x 2 = 240 bytes per token.
+_BLOCK = 240
+# Every linear layer adapted: input features per layer 8+8+8+8+8+8+16 = 64, over 2 layers 128; at
+# 0.05 dropout each saves a 2-byte autocast copy and a 1-byte mask: 384 bytes per token.
+_ADAPTER_PATH = 128 * 3
+_LORA = 2 * 2 * (16 + 12 + 12 + 16 + 24 + 24 + 24)  # rank 2, 2 blocks: 512 parameters
+# 1,152 linear-layer weights at 4 bits (576 bytes) with 18 one-byte block scales and one float32
+# second-level scale, then the other 848 parameters at bfloat16.
+_QLORA_WEIGHTS = 576 + 18 + 4 + 848 * 2
 
 
 def _tiny(**config: Any) -> ModelShape:
@@ -112,8 +128,23 @@ class TestModelShape:
         assert shape.load_dtype == load_dtype
         assert shape.output_head_parameters == head
         assert shape.gated_mlp is gated
-        assert (None if shape.linear_layers is None else len(shape.linear_layers)) == linear
+        layers = shape.linear_layers
+        assert (None if layers is None else sum(x.count for x in layers)) == linear
         assert shape.quantized == quantized
+
+    def test_linear_layers_are_held_once_per_kind(self) -> None:
+        layers = _fixture("Qwen/Qwen3-0.6B").linear_layers
+        assert layers is not None
+        assert len(layers) == 7
+        assert (
+            LinearLayer(
+                module="model.layers.*.self_attn.q_proj",
+                in_features=1024,
+                out_features=2048,
+                count=28,
+            )
+            in layers
+        )
 
     def test_the_qwen_header_and_its_config_agree_on_the_dimensions(self) -> None:
         shape = _fixture("Qwen/Qwen3-0.6B")
@@ -139,6 +170,10 @@ class TestModelShape:
         assert shape.quantized == "weights stored as F8_E4M3"
         assert shape.stored_bytes == 1020
 
+    def test_sub_byte_dtypes_are_counted_in_whole_bytes(self) -> None:
+        shape = model_shape(_TINY_CONFIG, parameter_counts={"F6_E2M3": 3, "F4": 3})
+        assert shape.stored_bytes == 4  # 18 + 12 bits, rounded up
+
     def test_an_unknown_dtype_leaves_the_parameters_unknown(self) -> None:
         shape = model_shape(_TINY_CONFIG, parameter_counts={"BF16": 10, "Q3_K": 5})
         assert shape.parameters is None
@@ -157,6 +192,15 @@ class TestModelShape:
         config = {**_TINY_CONFIG, "quantization_config": {"quant_method": "gptq <b>" + "y" * 40}}
         quantized = model_shape(config, parameter_counts={"BF16": 1}).quantized
         assert quantized == "quantization_config (gptqb" + "y" * 27 + ")"
+        typed = model_shape({**_TINY_CONFIG, "model_type": "lla<i>ma"}).model_type
+        assert typed == "llaima"
+
+    def test_a_malformed_header_names_its_tensor_safely(self) -> None:
+        with pytest.raises(ValueError, match=r"entry 'scriptalert1script' has an invalid shape"):
+            model_shape(
+                _TINY_CONFIG,
+                header={"<script>alert(1)</script>": {"dtype": "BF16", "shape": [-1]}},
+            )
 
     def test_a_multimodal_config_reads_its_text_config(self) -> None:
         config = {"model_type": "llava", "text_config": dict(_TINY_CONFIG)}
@@ -172,6 +216,19 @@ class TestModelShape:
         shape = model_shape(config, parameter_counts={"F32": 10, "F16": 90, "I64": 4})
         assert shape.load_dtype == "float16"
         assert shape.buffer_bytes == 32
+
+    def test_an_absent_tie_is_transformers_default_tied(self) -> None:
+        config = {k: v for k, v in _TINY_CONFIG.items() if k != "tie_word_embeddings"}
+        header = {
+            "model.embed_tokens.weight": {"dtype": "BF16", "shape": [10, 8]},
+            "lm_head.weight": {"dtype": "BF16", "shape": [10, 8]},
+        }
+        shape = model_shape(config, header=header)
+        assert shape.parameters == 80
+        assert shape.output_head_parameters == 0
+        assert any("transformers' default" in note for note in shape.notes)
+        counted = model_shape(config, parameter_counts={"BF16": 160})
+        assert counted.output_head_parameters == 0
 
     @pytest.mark.parametrize(
         "header",
@@ -200,12 +257,71 @@ class TestModelShape:
         assert model_shape(_TINY_CONFIG, header=header).parameters == 3
 
 
+class TestBounds:
+    """Untrusted metadata cannot make the estimate slow, overflow or confidently huge."""
+
+    @pytest.mark.parametrize("adapter", ["lora", "qlora", "none"])
+    def test_a_claimed_layer_count_past_the_bound_is_unknown_and_fast(self, adapter: str) -> None:
+        start = time.perf_counter()
+        shape = _tiny(num_hidden_layers=10**7)
+        estimate = estimate_training_memory(shape, _setup(adapter=adapter))
+        assert time.perf_counter() - start < 1.0
+        assert shape.num_layers is None
+        assert "num_hidden_layers is past the bound of 4,096, so it is unknown." in shape.notes
+        assert estimate.total_bytes is None
+
+    def test_the_layer_bound_is_inclusive(self) -> None:
+        assert _tiny(num_hidden_layers=MAX_LAYERS).num_layers == MAX_LAYERS
+        assert _tiny(num_hidden_layers=MAX_LAYERS + 1).num_layers is None
+
+    def test_a_model_at_the_layer_bound_builds_no_per_layer_objects(self) -> None:
+        shape = model_shape(
+            {**_TINY_CONFIG, "num_hidden_layers": MAX_LAYERS},
+            parameter_counts={"BF16": 10**9},
+        )
+        start = time.perf_counter()
+        estimate = estimate_training_memory(shape, _setup(adapter="qlora"))
+        assert time.perf_counter() - start < 1.0
+        assert _bytes(estimate)["adapter"] == 2 * 2 * (16 + 12 + 12 + 16 + 24 + 24 + 24) * 4 * (
+            MAX_LAYERS // 2
+        )
+
+    @pytest.mark.parametrize("key", ["hidden_size", "intermediate_size", "vocab_size", "head_dim"])
+    def test_a_dimension_past_the_bound_is_unknown(self, key: str) -> None:
+        shape = _tiny(**{key: 10**300})
+        estimate = estimate_training_memory(shape, _setup())
+        assert estimate.total_bytes is None
+        assert f"{key} is past the bound of {MAX_DIM:,}, so it is unknown." in shape.notes
+        assert all(c.bytes is None or c.bytes <= MAX_COUNT for c in estimate.components)
+
+    def test_a_huge_parameter_count_is_unknown_not_an_overflow(self) -> None:
+        shape = model_shape(_TINY_CONFIG, parameter_counts={"BF16": 10**400})
+        assert shape.parameters is None
+        assert "A parameter count is past the bound." in shape.notes
+        assert estimate_inference_memory(shape, dtype="checkpoint").total_bytes is None
+
+    def test_a_huge_sub_byte_tensor_is_unknown_not_an_overflow(self) -> None:
+        header = {"w.weight": {"dtype": "F4", "shape": [10**200, 10**200]}}
+        shape = model_shape(_TINY_CONFIG, header=header)
+        assert shape.parameters is None
+        assert shape.stored_bytes is None
+        assert "A tensor in the header is past the size bound." in shape.notes
+
+    def test_counts_whose_total_passes_the_bound_are_unknown(self) -> None:
+        shape = model_shape(_TINY_CONFIG, parameter_counts={"F32": MAX_COUNT, "BF16": MAX_COUNT})
+        assert shape.parameters is None
+        assert "The checkpoint's size is past the bound." in shape.notes
+
+    def test_a_huge_batch_is_unknown_not_a_huge_total(self) -> None:
+        estimate = estimate_training_memory(_tiny(), _setup(per_device_batch_size=10**30))
+        values = _bytes(estimate)
+        assert values["activations"] is None
+        assert values["logits"] is None
+        assert estimate.total_bytes is None
+
+
 class TestTinyModelArithmetic:
     """Every component of the hand-worked model, to the byte."""
-
-    _LORA = 2 * (2 * (16 + 12 + 12 + 16 + 24 + 24 + 24))  # rank 2, 2 blocks: 512 parameters
-    _BLOCK = 4 * 8 + 2 * 2 * 4 + 2 * 1 * 4 + 4 * 16  # 120 saved values per token and block
-    _TOKENS = 3 * 5
 
     @pytest.mark.parametrize(
         ("overrides", "expected"),
@@ -214,11 +330,11 @@ class TestTinyModelArithmetic:
                 {},
                 {
                     "weights": 4000,
-                    "adapter": 512 * 4,
-                    "gradients": 512 * 4,
-                    "optimizer": 512 * 8,
-                    "activations": 15 * 2 * 120 * 2,
-                    "logits": 15 * 10 * 10,
+                    "adapter": _LORA * 4,
+                    "gradients": _LORA * 4,
+                    "optimizer": _LORA * 8,
+                    "activations": 15 * (2 * _BLOCK + _ADAPTER_PATH),
+                    "logits": 15 * 10 * 14,
                     "runtime": _GIB,
                 },
             ),
@@ -229,8 +345,20 @@ class TestTinyModelArithmetic:
                     "adapter": 2048,
                     "gradients": 2048,
                     "optimizer": 4096,
-                    "activations": 15 * (2 * 8 + 120) * 2,
-                    "logits": 1500,
+                    "activations": 15 * (2 * 8 * 2 + _BLOCK + _ADAPTER_PATH // 2),
+                    "logits": 2100,
+                    "runtime": _GIB,
+                },
+            ),
+            (
+                {"lora_dropout": 0.0},
+                {
+                    "weights": 4000,
+                    "adapter": 2048,
+                    "gradients": 2048,
+                    "optimizer": 4096,
+                    "activations": 15 * (2 * _BLOCK + 128 * 2),
+                    "logits": 2100,
                     "runtime": _GIB,
                 },
             ),
@@ -240,22 +368,20 @@ class TestTinyModelArithmetic:
                     "weights": 4000,
                     "gradients": 4000,
                     "optimizer": 8000,
-                    "activations": 7200,
-                    "logits": 1500,
+                    "activations": 15 * 2 * _BLOCK,
+                    "logits": 2100,
                     "runtime": _GIB,
                 },
             ),
             (
-                # 1,152 linear-layer parameters at 4 bits with double-quantized constants, the
-                # other 848 at bfloat16.
                 {"adapter": "qlora"},
                 {
-                    "weights": 595 + 848 * 2,
+                    "weights": _QLORA_WEIGHTS,
                     "adapter": 2048,
                     "gradients": 2048,
                     "optimizer": 4096,
-                    "activations": 7200,
-                    "logits": 1500,
+                    "activations": 15 * (2 * _BLOCK + _ADAPTER_PATH),
+                    "logits": 2100,
                     "runtime": _GIB,
                 },
             ),
@@ -266,8 +392,8 @@ class TestTinyModelArithmetic:
                     "gradients": 4000,
                     "optimizer": 8000,
                     "reference_weights": 4000,
-                    "activations": 2 * 7200,
-                    "logits": 2 * 1500,
+                    "activations": 30 * 2 * _BLOCK,
+                    "logits": 30 * 10 * 12,
                     "runtime": _GIB,
                 },
             ),
@@ -279,11 +405,12 @@ class TestTinyModelArithmetic:
                     "optimizer": 8000,
                     "reference_weights": 0,
                     "activations": 14400,
-                    "logits": 3000,
+                    "logits": 3600,
                     "runtime": _GIB,
                 },
             ),
             (
+                # KTO's KL pass runs without gradients first: one sequence per row at the peak.
                 {"method": "kto"},
                 {
                     "weights": 4000,
@@ -291,8 +418,8 @@ class TestTinyModelArithmetic:
                     "gradients": 2048,
                     "optimizer": 4096,
                     "reference_weights": 0,
-                    "activations": 14400,
-                    "logits": 3000,
+                    "activations": 15 * (2 * _BLOCK + _ADAPTER_PATH),
+                    "logits": 15 * 10 * 12,
                     "runtime": _GIB,
                 },
             ),
@@ -303,7 +430,33 @@ class TestTinyModelArithmetic:
                     "gradients": 4000,
                     "optimizer": 8000,
                     "activations": 14400,
-                    "logits": 3000,
+                    "logits": 3600,
+                    "runtime": _GIB,
+                },
+            ),
+            (
+                # ORPO's kbit preparation keeps float32 norms: the 4h residual values at 4 bytes,
+                # plus autocast's 16-bit copies of the two normed inputs.
+                {"method": "orpo", "adapter": "qlora"},
+                {
+                    "weights": _QLORA_WEIGHTS,
+                    "adapter": 2048,
+                    "gradients": 2048,
+                    "optimizer": 4096,
+                    "activations": 30 * (2 * (128 + 176 + 32) + _ADAPTER_PATH),
+                    "logits": 3600,
+                    "runtime": _GIB,
+                },
+            ),
+            (
+                {"method": "orpo", "adapter": "qlora", "precision": "fp16"},
+                {
+                    "weights": 598 + 848 * 4,
+                    "adapter": 2048,
+                    "gradients": 2048,
+                    "optimizer": 4096,
+                    "activations": 30 * (2 * (128 + 176 + 32) + _ADAPTER_PATH),
+                    "logits": 3600,
                     "runtime": _GIB,
                 },
             ),
@@ -325,7 +478,7 @@ class TestTinyModelArithmetic:
                     "weights": 7680,
                     "gradients": 7680,
                     "optimizer": 15360,
-                    "activations": 15 * 2 * 120 * 4,
+                    "activations": 15 * 2 * 480,
                     "logits": 0,
                     "runtime": _GIB,
                 },
@@ -337,7 +490,7 @@ class TestTinyModelArithmetic:
                     "gradients": 4000,
                     "optimizer": 2000 * 2,
                     "activations": 7200,
-                    "logits": 1500,
+                    "logits": 2100,
                     "runtime": _GIB,
                 },
             ),
@@ -348,8 +501,20 @@ class TestTinyModelArithmetic:
                     "adapter": 2 * (16 + 12) * 2 * 4,
                     "gradients": 448,
                     "optimizer": 896,
-                    "activations": 7200,
-                    "logits": 1500,
+                    "activations": 15 * (2 * _BLOCK + 32 * 3),
+                    "logits": 2100,
+                    "runtime": _GIB,
+                },
+            ),
+            (
+                {"loss_type": "chunked_nll"},
+                {
+                    "weights": 4000,
+                    "adapter": 2048,
+                    "gradients": 2048,
+                    "optimizer": 4096,
+                    "activations": 12960,
+                    "logits": 15 * 10 * 14,
                     "runtime": _GIB,
                 },
             ),
@@ -362,6 +527,17 @@ class TestTinyModelArithmetic:
         assert estimate.unknown == ()
         held = ("weights", "reference_weights", "adapter")
         assert estimate.weights_bytes == sum(v for k, v in expected.items() if k in held)
+
+    def test_the_chunked_loss_holds_one_chunk_of_logits(self) -> None:
+        setup = _setup(loss_type="chunked_nll", per_device_batch_size=100, max_length=100)
+        assert _bytes(estimate_training_memory(_tiny(), setup))["logits"] == 256 * 10 * 14
+
+    def test_float32_logits(self) -> None:
+        shape = _tiny(torch_dtype="float32")
+        values = _bytes(estimate_training_memory(shape, _setup(adapter="none", precision="fp32")))
+        assert values["logits"] == 15 * 10 * 16
+        dpo = _setup(method="dpo", adapter="none", precision="fp32")
+        assert _bytes(estimate_training_memory(shape, dpo))["logits"] == 30 * 10 * 16
 
     def test_activations_and_logits_scale_with_the_batch(self) -> None:
         one = _bytes(estimate_training_memory(_tiny(), _setup(per_device_batch_size=1)))
@@ -378,8 +554,8 @@ class TestTinyModelArithmetic:
         }
         shape = model_shape(_TINY_CONFIG, header=header)
         assert shape.gated_mlp is False
-        acts = _bytes(estimate_training_memory(shape, _setup()))["activations"]
-        assert acts == 15 * 2 * (120 - 2 * 16) * 2
+        acts = _bytes(estimate_training_memory(shape, _setup(adapter="none")))["activations"]
+        assert acts == 15 * 2 * (_BLOCK - 2 * 16 * 2)
 
     def test_every_estimate_states_its_assumptions(self) -> None:
         estimate = estimate_training_memory(_tiny(), _setup(method="dpo"))
@@ -388,6 +564,12 @@ class TestTinyModelArithmetic:
         assert any("taken to be gated" in a for a in estimate.assumptions)
         assert any("upper bound" in a for a in estimate.assumptions)
         assert all(c.basis for c in estimate.components)
+
+    def test_the_logits_basis_says_it_is_approximate(self) -> None:
+        for method in ("sft", "dpo"):
+            estimate = estimate_training_memory(_tiny(), _setup(method=method))
+            logits = next(c for c in estimate.components if c.name == "logits")
+            assert logits.basis.startswith("about ")
 
 
 class TestPublishedReferences:
@@ -418,12 +600,14 @@ class TestPublishedReferences:
         setup = _setup(adapter="qlora", lora_r=16)
         by_header = _bytes(estimate_training_memory(_fixture("Qwen/Qwen3-0.6B"), setup))
         by_formula = _bytes(estimate_training_memory(from_counts, setup))
-        assert by_header["adapter"] == by_formula["adapter"]
-        assert by_header["weights"] == by_formula["weights"]
+        for name in ("adapter", "weights", "activations"):
+            assert by_header[name] == by_formula[name]
 
     def test_llama_2_7b_weights(self) -> None:
         shape = _fixture("meta-llama/Llama-2-7b-hf")
-        assert estimate_inference_memory(shape).total_bytes == 6_738_415_616 * 2
+        assert estimate_inference_memory(shape, dtype="checkpoint").total_bytes == (
+            6_738_415_616 * 2
+        )
         full = _bytes(estimate_training_memory(shape, _setup(adapter="none")))
         assert full["weights"] == full["gradients"] == 6_738_415_616 * 2
         assert full["optimizer"] == 6_738_415_616 * 4
@@ -434,11 +618,18 @@ class TestPublishedReferences:
         assert weights["weights"] == (6_738_415_616 - 32_000 * 4096) * 4
 
     def test_the_gptq_checkpoint_loads_at_its_stored_size(self) -> None:
-        estimate = estimate_inference_memory(_fixture("TheBloke/Llama-2-7B-Chat-GPTQ"))
+        estimate = estimate_inference_memory(
+            _fixture("TheBloke/Llama-2-7B-Chat-GPTQ"), dtype="vllm_auto"
+        )
         assert estimate.total_bytes == 2048 * 4 + 816_963_584 * 4 + 314_363_904 * 2
         assert estimate.components[0].basis == "the checkpoint's stored bytes " + (
             "(quantization_config (gptq))"
         )
+
+    def test_roberta_is_an_sdpa_encoder(self) -> None:
+        setup = _setup(method="seq_cls", adapter="none", max_length=8)
+        estimate = estimate_training_memory(_fixture("FacebookAI/roberta-base"), setup)
+        assert _bytes(estimate)["activations"] is not None
 
 
 class TestUnknowns:
@@ -452,6 +643,47 @@ class TestUnknowns:
         assert estimate.total_bytes is None
         assert estimate.weights_bytes == 4000
         assert "activations: the config does not give intermediate_size" in estimate.unknown
+
+    @pytest.mark.parametrize(
+        ("model_type", "shown"),
+        [
+            ("deberta-v2", "'deberta-v2'"),
+            ("mamba", "'mamba'"),
+            ("jamba", "'jamba'"),
+            (None, "an unnamed model_type"),
+        ],
+    )
+    def test_blocks_the_formula_does_not_describe_are_unknown(
+        self, model_type: str | None, shown: str
+    ) -> None:
+        shape = _tiny(model_type=model_type)
+        estimate = estimate_training_memory(shape, _setup())
+        assert _bytes(estimate)["activations"] is None
+        reason = f"activations: {shown} is not an architecture whose blocks the formula describes"
+        assert reason in estimate.unknown
+
+    def test_a_trainer_that_does_not_truncate_has_no_length(self) -> None:
+        estimate = estimate_training_memory(_tiny(), _setup(max_length=None))
+        values = _bytes(estimate)
+        assert values["activations"] is None
+        assert values["logits"] is None
+        assert estimate.weights_bytes == 4000 + 2048
+
+    @pytest.mark.parametrize(
+        ("overrides", "reason"),
+        [
+            ({"use_liger_kernel": True}, "logits: the Liger kernel's fused loss is not modelled"),
+            ({"loss_type": "made_up"}, "logits: loss_type 'made_up' is not modelled"),
+            (
+                {"activation_offloading": True},
+                "activations: activation offloading to the CPU is not modelled",
+            ),
+        ],
+    )
+    def test_unmodelled_loss_and_offloading(self, overrides: dict[str, Any], reason: str) -> None:
+        estimate = estimate_training_memory(_tiny(), _setup(**overrides))
+        assert reason in estimate.unknown
+        assert estimate.total_bytes is None
 
     def test_a_quantized_checkpoint_has_no_training_estimate(self) -> None:
         estimate = estimate_training_memory(
@@ -485,7 +717,7 @@ class TestUnknowns:
         training = estimate_training_memory(shape, _setup())
         assert training.total_bytes is None
         assert training.weights_bytes is None
-        inference = estimate_inference_memory(shape)
+        inference = estimate_inference_memory(shape, dtype="checkpoint")
         assert inference.total_bytes is None
         assert inference.unknown == ("weights: the model's parameter count is unknown",)
 
@@ -495,12 +727,43 @@ class TestUnknowns:
             parameter_counts={"F64": 10},
         )
         assert shape.load_dtype is None
-        assert estimate_inference_memory(shape).total_bytes is None
+        assert estimate_inference_memory(shape, dtype="checkpoint").total_bytes is None
         assert estimate_inference_memory(shape, dtype="bfloat16").total_bytes == 20
 
     def test_a_disabled_method_is_refused(self) -> None:
         with pytest.raises(UnsupportedMethodError):
             estimate_training_memory(_tiny(), _setup(method="grpo"))
+
+
+class TestInferenceDtypePolicy:
+    """The engine's dtype policy decides the weights' width."""
+
+    @pytest.mark.parametrize(
+        ("dtype", "expected"),
+        [
+            ("checkpoint", 4 * 137_022_720),
+            ("vllm_auto", 2 * 137_022_720),
+            ("bfloat16", 2 * 137_022_720),
+            ("float32", 4 * 137_022_720),
+        ],
+    )
+    def test_a_float32_checkpoint(self, dtype: Any, expected: int) -> None:
+        shape = _fixture("openai-community/gpt2")
+        assert estimate_inference_memory(shape, dtype=dtype).total_bytes == expected
+
+    def test_vllm_auto_keeps_a_16_bit_checkpoint(self) -> None:
+        shape = _fixture("meta-llama/Llama-2-7b-hf")
+        estimate = estimate_inference_memory(shape, dtype="vllm_auto")
+        assert estimate.total_bytes == 6_738_415_616 * 2
+
+    def test_vllm_auto_does_not_block_a_float32_checkpoint_that_fits_at_16_bits(self) -> None:
+        shape = model_shape(
+            _TINY_CONFIG | {"torch_dtype": "float32"}, parameter_counts={"F32": 10**10}
+        )
+        assert estimate_inference_memory(shape, dtype="checkpoint").fit(30 * 10**9).verdict == (
+            "weights_exceed_gpu"
+        )
+        assert estimate_inference_memory(shape, dtype="vllm_auto").fit(30 * 10**9).verdict == "fits"
 
 
 class TestFit:
@@ -535,7 +798,9 @@ class TestFit:
         assert (fit.estimate_bytes, fit.weights_bytes) == (total, weights)
 
     def test_inference_weights_against_a_small_device(self) -> None:
-        estimate = estimate_inference_memory(_fixture("meta-llama/Llama-2-7b-hf"))
+        estimate = estimate_inference_memory(
+            _fixture("meta-llama/Llama-2-7b-hf"), dtype="vllm_auto"
+        )
         assert estimate.fit(24 * 10**9).verdict == "fits"
         assert estimate.fit(12 * 10**9).verdict == "weights_exceed_gpu"
 
@@ -550,6 +815,13 @@ class TestSetupFromConfig:
         assert (setup.per_device_batch_size, setup.max_length) == (1, 2048)
         assert (setup.precision, setup.gradient_checkpointing) == ("bf16", True)
         assert setup.optimizer is None
+        assert setup.loss_type is None
+        assert setup.lora_dropout == 0.05
+
+    def test_fp32_renders_no_bf16_key_so_trl_trains_in_bf16(self) -> None:
+        config = SFTConfig(model_id="m", output_dir="/o", precision="fp32")
+        setup = TrainingSetup.from_config(config, method="sft", adapter="none")
+        assert setup.precision == "bf16"
 
     def test_extra_trainer_args_win(self) -> None:
         config = SFTConfig(
@@ -561,14 +833,37 @@ class TestSetupFromConfig:
                 "optim": "paged_adamw_8bit",
                 "gradient_checkpointing": False,
                 "bf16": False,
+                "loss_type": "chunked_nll",
+                "use_liger_kernel": True,
+                "activation_offloading": True,
             },
         )
-        setup = TrainingSetup.from_config(config, method="sft", adapter="qlora", lora_r=64)
+        setup = TrainingSetup.from_config(
+            config, method="sft", adapter="qlora", lora_r=64, lora_dropout=0.0
+        )
         assert setup.per_device_batch_size == 16
         assert setup.optimizer == "paged_adamw_8bit"
         assert not setup.gradient_checkpointing
         assert setup.precision == "fp32"
-        assert setup.lora_r == 64
+        assert (setup.lora_r, setup.lora_dropout) == (64, 0.0)
+        assert setup.loss_type == "chunked_nll"
+        assert setup.use_liger_kernel
+        assert setup.activation_offloading
+
+    def test_an_untruncated_max_length_is_unknown(self) -> None:
+        config = SFTConfig(model_id="m", output_dir="/o", extra_trainer_args={"max_length": None})
+        setup = TrainingSetup.from_config(config, method="sft", adapter="lora")
+        assert setup.max_length is None
+
+    def test_fsdp_activation_checkpointing_counts_as_checkpointing(self) -> None:
+        config = SFTConfig(
+            model_id="m",
+            output_dir="/o",
+            gradient_checkpointing=False,
+            extra_trainer_args={"fsdp_config": {"activation_checkpointing": True}},
+        )
+        setup = TrainingSetup.from_config(config, method="sft", adapter="lora")
+        assert setup.gradient_checkpointing
 
     def test_dpo_reads_its_max_length_and_precompute(self) -> None:
         config = DPOConfig(
