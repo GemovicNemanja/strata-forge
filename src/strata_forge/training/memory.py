@@ -26,8 +26,9 @@ The training model follows how the installed transformers, TRL and peft train:
   inside the blocks at 4 bits plus its quantization constants, the rest at the load dtype (ORPO
   prepares a QLoRA model with peft's ``prepare_model_for_kbit_training``, which upcasts them).
 - **adapter / gradients / optimizer**: LoRA weights, their gradients and two AdamW states in float32
-  (peft keeps adapter weights in float32); a full fine-tune keeps gradients and both AdamW states in
-  the parameters' dtype.
+  (peft keeps adapter weights in float32), except QLoRA under SFT, DPO and KTO, whose trainers cast
+  the trainable weights to bf16; a full fine-tune keeps gradients and both AdamW states in the
+  parameters' dtype.
 - **reference_weights**: a second frozen copy of the model for DPO / KTO without an adapter.
 - **activations**: per token and block, what an SDPA decoder or encoder block saves for backward,
   plus what each LoRA-adapted module saves again on the adapter's path; with gradient
@@ -41,7 +42,7 @@ Pure: no network, no ``torch``, no device.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -55,6 +56,7 @@ __all__ = [
     "MAX_COUNT",
     "MAX_DIM",
     "MAX_LAYERS",
+    "MAX_TARGET_MODULES",
     "LinearLayer",
     "MemoryComponent",
     "MemoryEstimate",
@@ -90,6 +92,11 @@ MAX_DIM = 1 << 20
 MAX_COUNT = 1 << 53
 #: The most header entries read; a longer header leaves the parameters unknown.
 _MAX_TENSORS = 1 << 20
+#: The most kinds of linear layer read from a header; past it the config's formula is used.
+_MAX_LINEAR_KINDS = 4096
+#: The most ``target_modules`` a setup names, and the longest name.
+MAX_TARGET_MODULES = 64
+_MAX_TARGET_LENGTH = 256
 
 _LOAD_DTYPE_BYTES: dict[LoadDtype, int] = {"float32": 4, "float16": 2, "bfloat16": 2}
 _SAFETENSORS_LOAD: dict[str, LoadDtype] = {"F32": "float32", "F16": "float16", "BF16": "bfloat16"}
@@ -128,6 +135,37 @@ _SDPA_BLOCK_TYPES = frozenset(
         "xlm-roberta",
     }
 )
+#: ``tie_word_embeddings`` when a config omits it: each model type's own config-class default, as
+#: the locked transformers declares it. A type not listed has no known default.
+_TIE_DEFAULTS: dict[str, bool] = {
+    "llama": False,
+    "mistral": False,
+    "mixtral": False,
+    "qwen2": False,
+    "qwen2_moe": False,
+    "qwen3": False,
+    "phi": False,
+    "phi3": False,
+    "granite": False,
+    "olmo": False,
+    "olmo2": False,
+    "gpt_neox": False,
+    "gemma": True,
+    "gemma2": True,
+    "gemma3_text": True,
+    "starcoder2": True,
+    "gpt2": True,
+    "bert": True,
+    "roberta": True,
+    "xlm-roberta": True,
+    "deberta-v2": True,
+}
+#: Allow-listed blocks with dropout layers of their own: each keeps a one-byte mask over the
+#: hidden values after attention and after the MLP.
+_DROPOUT_BLOCK_TYPES = frozenset({"gpt2", "bert", "roberta", "xlm-roberta"})
+#: Methods whose trainer casts a QLoRA model's trainable parameters to bf16 (QLoRA's recipe); ORPO
+#: prepares the model with peft's kbit preparation instead and keeps them in float32.
+_BF16_QLORA_ADAPTER_METHODS = frozenset({"sft", "dpo", "kto"})
 #: Methods that score a second, frozen copy of the model. Held equal to the preference runner's own
 #: set by a test.
 _REFERENCE_METHODS = frozenset({"dpo", "kto"})
@@ -226,7 +264,9 @@ class TrainingSetup(BaseModel):
     lora_r: int = Field(default=16, ge=1)
     lora_dropout: float = Field(default=0.05, ge=0.0, le=1.0)
     #: peft's ``target_modules``; ``None`` is peft's per-architecture default.
-    target_modules: tuple[str, ...] | None = None
+    target_modules: tuple[Annotated[str, Field(max_length=_MAX_TARGET_LENGTH)], ...] | None = Field(
+        default=None, max_length=MAX_TARGET_MODULES
+    )
     per_device_batch_size: int = Field(ge=1)
     #: ``None`` when the trainer does not truncate, so a sequence's length is unknown.
     max_length: int | None = Field(ge=1)
@@ -480,7 +520,7 @@ class _Reading:
 
 
 def _read_header(
-    header: Mapping[str, object], tie: bool, vocab: int | None, notes: list[str]
+    header: Mapping[str, object], tie: bool | None, vocab: int | None, notes: list[str]
 ) -> _Reading:
     reading = _Reading()
     if len(header) > _MAX_TENSORS:
@@ -508,7 +548,7 @@ def _read_header(
     layers: dict[tuple[str, int, int], int] = {}
     for name, dtype, dims, numel in tensors:
         is_head = name.endswith(_HEAD_NAMES)
-        if is_head and tie and dims in embedding_shapes:
+        if is_head and tie is True and dims in embedding_shapes:
             notes.append("The checkpoint stores its tied output head twice; it is held once.")
             continue
         if is_head and dtype in _FLOAT_BITS:
@@ -519,6 +559,12 @@ def _read_header(
             layers[key] = layers.get(key, 0) + 1
     reading.bits = counts
     reading.head_parameters = head
+    if len(layers) > _MAX_LINEAR_KINDS:
+        notes.append(
+            f"The header lists more than {_MAX_LINEAR_KINDS:,} kinds of linear layer, past the "
+            "bound; the config's formula stands in for them."
+        )
+        return reading
     reading.linear = tuple(
         LinearLayer(module=m, in_features=i, out_features=o, count=n)
         for (m, i, o), n in sorted(layers.items())
@@ -531,7 +577,7 @@ def _read_header(
 
 def _read_counts(
     parameter_counts: Mapping[str, object],
-    tie: bool,
+    tie: bool | None,
     head_size: int | None,
     notes: list[str],
 ) -> _Reading:
@@ -546,15 +592,42 @@ def _read_counts(
             reading.complete = False
             return reading
         reading.bits[dtype] = count
-    if not tie:
+    if tie is False:
         reading.head_parameters = head_size
-    else:
+    elif tie is True:
         reading.head_parameters = 0
         notes.append(
             "Parameter counts cannot show a tied output head stored twice; any such copy is "
             "counted."
         )
+    else:
+        notes.append(
+            "Parameter counts cannot show whether an output head is stored; any is counted."
+        )
     return reading
+
+
+def _tie(config: Mapping[str, object], text: Mapping[str, object], notes: list[str]) -> bool | None:
+    """Whether the output head is tied: the config's own value, else its model type's default.
+
+    ``None`` when neither says, and then a head the checkpoint stores is counted as its own.
+    """
+    value = text.get("tie_word_embeddings", config.get("tie_word_embeddings"))
+    if isinstance(value, bool):
+        return value
+    model_type = _label(text.get("model_type")) or _label(config.get("model_type"))
+    default = _TIE_DEFAULTS.get(model_type)
+    if default is None:
+        notes.append(
+            "tie_word_embeddings is absent and the model type has no known default; an output "
+            "head the checkpoint stores is counted."
+        )
+    else:
+        notes.append(
+            f"tie_word_embeddings is absent; {model_type}'s default "
+            f"({'tied' if default else 'untied'}) is taken."
+        )
+    return default
 
 
 def model_shape(
@@ -583,10 +656,7 @@ def model_shape(
     hidden = _dim(text, notes, MAX_DIM, "hidden_size", "n_embd", "d_model")
     heads = _dim(text, notes, MAX_DIM, "num_attention_heads", "n_head")
     vocab = _dim(text, notes, MAX_DIM, "vocab_size") or _dim(config, notes, MAX_DIM, "vocab_size")
-    tie_value = text.get("tie_word_embeddings", config.get("tie_word_embeddings"))
-    tie = tie_value is not False
-    if tie_value is None:
-        notes.append("tie_word_embeddings is absent; transformers' default, a tied head, is taken.")
+    tie = _tie(config, text, notes)
 
     reading = _Reading()
     if header is not None:
@@ -737,12 +807,20 @@ def _block_linear(shape: ModelShape, gated: bool) -> tuple[LinearLayer, ...] | N
 
 
 def _targeted(layers: Iterable[LinearLayer], targets: tuple[str, ...]) -> list[LinearLayer]:
-    """peft's ``target_modules`` match: a module's full name or a dotted suffix of it."""
-    return [
-        layer
-        for layer in layers
-        if any(layer.module == t or layer.module.endswith(f".{t}") for t in targets)
-    ]
+    """peft's ``target_modules`` match: a module's full name or a dotted suffix of it.
+
+    A name and every dotted suffix of it end in the same component, so each target is checked
+    only against the layers that share its last component.
+    """
+    by_last: dict[str, list[LinearLayer]] = {}
+    for layer in layers:
+        by_last.setdefault(layer.module.rsplit(".", 1)[-1], []).append(layer)
+    hit: dict[int, LinearLayer] = {}
+    for target in targets:
+        for layer in by_last.get(target.rsplit(".", 1)[-1], ()):
+            if layer.module == target or layer.module.endswith(f".{target}"):
+                hit[id(layer)] = layer
+    return list(hit.values())
 
 
 def _adapted(
@@ -786,6 +864,13 @@ def _four_bit_bytes(quant: int) -> int:
     return -(-quant // 2) + constants
 
 
+def _adapter_bytes(setup: TrainingSetup, method: str) -> int:
+    """Bytes per LoRA weight: float32 (peft's own), bf16 where the trainer casts QLoRA's."""
+    if setup.adapter == "qlora" and method in _BF16_QLORA_ADAPTER_METHODS:
+        return 2
+    return 4
+
+
 def _kbit_upcast(setup: TrainingSetup, method: str) -> bool:
     """ORPO prepares a QLoRA model with peft's kbit preparation, which upcasts to float32."""
     return method == "orpo" and setup.adapter == "qlora"
@@ -797,6 +882,7 @@ def _model_state(
     method: str,
     parts: _Parts,
     gated: bool,
+    adapted: tuple[list[LinearLayer] | None, str],
 ) -> None:
     """Weights, reference weights, adapter, gradients and optimizer states."""
     seq_cls = method == "seq_cls"
@@ -849,20 +935,21 @@ def _model_state(
     if setup.adapter == "none":
         trainable, trainable_bytes, label = params, width, "parameter"
     else:
-        adapted, reason = _adapted(shape, setup, gated, parts)
-        trainable_bytes, label = 4, "LoRA parameter"
-        if adapted is None:
+        layers_adapted, reason = adapted
+        trainable_bytes, label = _adapter_bytes(setup, method), "LoRA parameter"
+        if layers_adapted is None:
             trainable = None
             for name in ("adapter", "gradients", "optimizer"):
                 parts.add(name, None, reason)
         else:
             trainable = sum(
-                setup.lora_r * (x.in_features + x.out_features) * x.count for x in adapted
+                setup.lora_r * (x.in_features + x.out_features) * x.count for x in layers_adapted
             )
+            kind = "float32" if trainable_bytes == 4 else "bf16, as the trainer casts QLoRA's"
             parts.add(
                 "adapter",
-                trainable * 4,
-                f"{trainable:,} LoRA parameters (rank {setup.lora_r}) in float32",
+                trainable * trainable_bytes,
+                f"{trainable:,} LoRA parameters (rank {setup.lora_r}) in {kind}",
             )
     if trainable is not None:
         parts.add(
@@ -921,6 +1008,7 @@ def _activations(
     method: str,
     parts: _Parts,
     gated: bool,
+    adapted: tuple[list[LinearLayer] | None, str],
     act_bytes: int,
     tokens: int,
     rows: str,
@@ -945,18 +1033,27 @@ def _activations(
             "ORPO's kbit preparation keeps the norms in float32, so the residual stream is "
             "float32 under bf16 autocast."
         )
+    if shape.model_type in _DROPOUT_BLOCK_TYPES:
+        block += 2 * h
+        parts.assumptions.append(
+            f"A {shape.model_type} block's two hidden dropout masks are counted (one byte per "
+            "value); a trainer that turns dropout off holds less."
+        )
     adapter_note = ""
     adapter_total = 0
     if setup.adapter != "none":
-        adapted, _ = _adapted(shape, setup, gated, _Parts(()))
-        if adapted is None:
+        layers_adapted = adapted[0]
+        if layers_adapted is None:
             parts.add("activations", None, "the adapted layers are unknown")
             return
-        # peft casts each adapted module's input to the adapter's float32, applies its own dropout
-        # and feeds lora_A, which saves its (autocast) input; dropout adds a one-byte mask.
-        without_dropout = act_bytes if act_bytes == 2 else 0
+        # peft casts each adapted module's input to the adapter's dtype, applies its own dropout
+        # and feeds lora_A, which saves its input; dropout adds a one-byte mask. A float32 adapter
+        # under 16-bit autocast keeps its own 16-bit copy; a bf16 adapter on bf16 inputs needs
+        # none, and neither does a float32 adapter on float32 inputs.
+        own_copy = act_bytes == 2 and _adapter_bytes(setup, method) == 4
+        without_dropout = act_bytes if own_copy else 0
         per_in = act_bytes + 1 if setup.lora_dropout > 0 else without_dropout
-        adapter_total = sum(x.in_features * x.count for x in adapted) * per_in
+        adapter_total = sum(x.in_features * x.count for x in layers_adapted) * per_in
         adapter_note = f"; the adapter path {per_in} bytes per adapted input feature"
     if setup.gradient_checkpointing:
         per_token = layers * h * resid_bytes + block + adapter_total // layers
@@ -1017,7 +1114,12 @@ def _logits(
 
 
 def _batch_state(
-    shape: ModelShape, setup: TrainingSetup, method: str, parts: _Parts, gated: bool
+    shape: ModelShape,
+    setup: TrainingSetup,
+    method: str,
+    parts: _Parts,
+    gated: bool,
+    adapted: tuple[list[LinearLayer] | None, str],
 ) -> None:
     """Activations and logits over every token of one micro-batch at the maximum length."""
     weight_bytes = (
@@ -1045,7 +1147,7 @@ def _batch_state(
         f"Every sequence is padded to the maximum length ({setup.max_length:,} tokens), "
         "the worst case."
     )
-    _activations(shape, setup, method, parts, gated, act_bytes, tokens, rows)
+    _activations(shape, setup, method, parts, gated, adapted, act_bytes, tokens, rows)
     _logits(shape, setup, method, parts, act_bytes, tokens, rows)
 
 
@@ -1062,8 +1164,9 @@ def estimate_training_memory(shape: ModelShape, setup: TrainingSetup) -> MemoryE
         parts.assumptions.append(
             "The MLP is taken to be gated (three projections), the larger case."
         )
-    _model_state(shape, setup, method, parts, gated)
-    _batch_state(shape, setup, method, parts, gated)
+    adapted = _adapted(shape, setup, gated, parts) if setup.adapter != "none" else (None, "")
+    _model_state(shape, setup, method, parts, gated, adapted)
+    _batch_state(shape, setup, method, parts, gated, adapted)
     parts.add("runtime", _RUNTIME_BYTES, "CUDA context and library workspaces, taken as 1 GiB")
     parts.assumptions.extend(
         [

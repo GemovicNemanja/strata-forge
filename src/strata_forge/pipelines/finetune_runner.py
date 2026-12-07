@@ -55,7 +55,7 @@ import sys
 import time
 from collections.abc import Mapping  # runtime: isinstance below
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -152,7 +152,10 @@ class LoraSpec(BaseModel):
     alpha: int = Field(default=32, ge=1, le=1024)
     dropout: float = Field(default=0.05, ge=0.0, le=1.0)
     # None -> peft's per-architecture defaults, which is the right answer for almost every model.
-    target_modules: tuple[str, ...] | None = None
+    # Bounded like the memory estimate that reads it: at most 64 names of at most 256 characters.
+    target_modules: tuple[Annotated[str, Field(max_length=256)], ...] | None = Field(
+        default=None, max_length=64
+    )
 
 
 class FinetuneSpec(BaseModel):

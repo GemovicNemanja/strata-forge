@@ -679,10 +679,13 @@ reason in `unknown`; the total is then `None` too. It never substitutes a guess:
 
 **Bounded on untrusted metadata.** The config and header come from a repository someone else
 controls. At most `MAX_LAYERS` (4,096) blocks, dimensions up to `MAX_DIM` (2^20), tensor sizes,
-counts and byte totals up to `MAX_COUNT` (2^53), and at most 2^20 header entries; a value past its
-bound is unknown, never a long computation or an overflow. Linear layers are held once per kind
-with a count (`LinearLayer`), so the work is proportional to the header's entries, never to a
-claimed layer count. Repo-supplied names (dtypes, `quant_method`, `model_type`, tensor names in
+counts and byte totals up to `MAX_COUNT` (2^53), at most 2^20 header entries and 4,096 kinds of
+linear layer (past that, the config's formula stands in); a value past its bound is unknown, never
+a long computation or an overflow. Linear layers are held once per kind with a count
+(`LinearLayer`), so the work is proportional to the header's entries, never to a claimed layer
+count. `target_modules` holds at most `MAX_TARGET_MODULES` (64) names of at most 256 characters,
+in `TrainingSetup` and in a run spec's `LoraSpec` alike, and each name is matched only against the
+layers sharing its last component. Repo-supplied names (dtypes, `quant_method`, `model_type`, tensor names in
 errors) are reduced to word characters, at most 32, before they reach any text. Only the
 documented `ValueError` (a malformed header entry or count, or both sources given) surfaces.
 
@@ -691,13 +694,18 @@ documented `ValueError` (a malformed header entry or count, or both sources give
 - **weights**: the floating-point parameters at the dtype the runner loads them in: the
   checkpoint's own for the TRL methods (transformers 5 loads `dtype="auto"`), float32 for
   `seq_cls`, which also does not load an untied output head. A tied head the header stores twice
-  is held once; an absent `tie_word_embeddings` is transformers' default, tied. Under QLoRA every
+  is held once. An absent `tie_word_embeddings` takes the model type's own config-class default
+  in the locked transformers (untied for llama, mistral, mixtral, qwen2, qwen2_moe, qwen3, phi,
+  phi3, granite, olmo, olmo2 and gpt_neox; tied for gemma, gemma2, gemma3_text, starcoder2,
+  gpt2, bert, roberta, xlm-roberta and deberta-v2); for any other type both stored tensors count. Under QLoRA every
   linear layer inside the blocks is 4-bit NF4 in blocks of 64 with its quantization constants
   (double-quantized, per `QLoRAConfig`'s default), the rest at the load dtype. ORPO prepares a
   QLoRA model with peft's `prepare_model_for_kbit_training`, which upcasts the rest to float32;
   under bf16 TRL recasts the embeddings and head back to bf16 and keeps the norms in float32.
 - **adapter, gradients, optimizer**: LoRA's `r x (in + out)` per adapted layer, in float32 (peft
-  keeps adapter weights in float32), with a float32 gradient and two AdamW states each. A full
+  keeps adapter weights in float32), with a gradient and two AdamW states each in the same dtype.
+  Under QLoRA, SFT, DPO and KTO cast the trainable weights to bf16 (QLoRA's recipe), so all three
+  are two bytes per weight; ORPO's kbit preparation keeps them in float32. A full
   fine-tune keeps gradients and both states in the parameters' dtype. With `target_modules` unset
   (peft's per-architecture default) the adapter is counted on every linear layer in the blocks, an
   upper bound, and stated as one.
@@ -709,9 +717,12 @@ documented `ValueError` (a malformed header entry or count, or both sources give
   plus `2(q + kv) + 4i` projection values for a gated MLP (`2i` ungated), with SDPA keeping no
   attention-score matrix; two bytes each under bf16 / fp16, four in full float32. Under ORPO's
   kbit preparation the float32 norms make the residual values float32, with autocast's 16-bit
-  copies of the two normed inputs. Each LoRA-adapted module saves its input again on the
-  adapter's path (peft casts it to float32 and autocast keeps a 16-bit copy for `lora_A`), plus a
-  one-byte dropout mask when `lora_dropout > 0`. With gradient checkpointing, one `h` input per
+  copies of the two normed inputs. A gpt2, bert or roberta block also keeps its two hidden
+  dropout masks (one byte per value; a trainer that turns dropout off holds less). Each
+  LoRA-adapted module saves its input again on the adapter's path when the cast or dropout makes
+  a new tensor (a float32 adapter under 16-bit autocast keeps a 16-bit copy for `lora_A`; dropout
+  keeps its output and a one-byte mask); a bf16 QLoRA adapter without dropout saves nothing of
+  its own. With gradient checkpointing, one `h` input per
   block plus one block recomputed.
 - **logits**, approximate and labelled so: the loss's tensors over the vocabulary at the start of
   backward. SFT's default full cross-entropy (`nll`, `dft`) holds about 14 bytes per logit at

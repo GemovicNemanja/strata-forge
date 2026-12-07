@@ -15,6 +15,7 @@ from strata_forge.training.memory import (
     MAX_COUNT,
     MAX_DIM,
     MAX_LAYERS,
+    MAX_TARGET_MODULES,
     MemoryEstimate,
     ModelShape,
     TrainingSetup,
@@ -217,18 +218,56 @@ class TestModelShape:
         assert shape.load_dtype == "float16"
         assert shape.buffer_bytes == 32
 
-    def test_an_absent_tie_is_transformers_default_tied(self) -> None:
-        config = {k: v for k, v in _TINY_CONFIG.items() if k != "tie_word_embeddings"}
-        header = {
-            "model.embed_tokens.weight": {"dtype": "BF16", "shape": [10, 8]},
-            "lm_head.weight": {"dtype": "BF16", "shape": [10, 8]},
+    @staticmethod
+    def _both_heads(rows: int = 10, cols: int = 8) -> dict[str, object]:
+        return {
+            "model.embed_tokens.weight": {"dtype": "BF16", "shape": [rows, cols]},
+            "lm_head.weight": {"dtype": "BF16", "shape": [rows, cols]},
         }
-        shape = model_shape(config, header=header)
+
+    def test_an_absent_tie_on_llama_is_untied_so_both_tensors_count(self) -> None:
+        config = {k: v for k, v in _TINY_CONFIG.items() if k != "tie_word_embeddings"}
+        shape = model_shape(config, header=self._both_heads(128_256, 4096))
+        assert shape.parameters == 2 * 128_256 * 4096
+        assert shape.output_head_parameters == 128_256 * 4096
+        assert "tie_word_embeddings is absent; llama's default (untied) is taken." in shape.notes
+        counted = model_shape(config, parameter_counts={"BF16": 160})
+        assert counted.output_head_parameters == 80
+
+    def test_an_absent_tie_on_gemma_is_tied_so_the_head_is_held_once(self) -> None:
+        config = {k: v for k, v in _TINY_CONFIG.items() if k != "tie_word_embeddings"}
+        config["model_type"] = "gemma"
+        shape = model_shape(config, header=self._both_heads())
         assert shape.parameters == 80
         assert shape.output_head_parameters == 0
-        assert any("transformers' default" in note for note in shape.notes)
+        assert "tie_word_embeddings is absent; gemma's default (tied) is taken." in shape.notes
+        assert model_shape(config, parameter_counts={"BF16": 80}).output_head_parameters == 0
+
+    def test_an_absent_tie_on_an_unknown_type_counts_both_tensors(self) -> None:
+        config = {k: v for k, v in _TINY_CONFIG.items() if k != "tie_word_embeddings"}
+        config["model_type"] = "made_up"
+        shape = model_shape(config, header=self._both_heads())
+        assert shape.parameters == 160
+        assert shape.output_head_parameters == 80
         counted = model_shape(config, parameter_counts={"BF16": 160})
-        assert counted.output_head_parameters == 0
+        assert counted.output_head_parameters is None
+        assert any("no known default" in note for note in shape.notes)
+
+    @pytest.mark.parametrize(
+        ("model_type", "tied"),
+        [
+            ("llama", False),
+            ("qwen3", False),
+            ("mistral", False),
+            ("starcoder2", True),
+            ("gpt2", True),
+        ],
+    )
+    def test_the_tie_defaults(self, model_type: str, tied: bool) -> None:
+        config = {k: v for k, v in _TINY_CONFIG.items() if k != "tie_word_embeddings"}
+        config["model_type"] = model_type
+        shape = model_shape(config, header=self._both_heads())
+        assert shape.parameters == (80 if tied else 160)
 
     @pytest.mark.parametrize(
         "header",
@@ -282,7 +321,8 @@ class TestBounds:
         start = time.perf_counter()
         estimate = estimate_training_memory(shape, _setup(adapter="qlora"))
         assert time.perf_counter() - start < 1.0
-        assert _bytes(estimate)["adapter"] == 2 * 2 * (16 + 12 + 12 + 16 + 24 + 24 + 24) * 4 * (
+        # SFT casts a QLoRA adapter to bf16: two bytes per LoRA weight.
+        assert _bytes(estimate)["adapter"] == 2 * 2 * (16 + 12 + 12 + 16 + 24 + 24 + 24) * 2 * (
             MAX_LAYERS // 2
         )
 
@@ -318,6 +358,54 @@ class TestBounds:
         assert values["activations"] is None
         assert values["logits"] is None
         assert estimate.total_bytes is None
+
+
+class TestTargetBounds:
+    """target_modules and the header's kinds of linear layer are bounded, and matching is linear."""
+
+    @staticmethod
+    def _kinds(n: int) -> dict[str, object]:
+        # Every kind shares the last component "x", the worst case for matching by suffix.
+        return {
+            f"model.layers.0.block{k}.x.weight": {"dtype": "BF16", "shape": [8, 8]}
+            for k in range(n)
+        }
+
+    def test_matching_at_the_bounds_is_fast(self) -> None:
+        shape = model_shape(_TINY_CONFIG, header=self._kinds(4096))
+        assert shape.linear_layers is not None
+        assert len(shape.linear_layers) == 4096
+        targets = tuple(f"block{k}.x" for k in range(MAX_TARGET_MODULES))
+        start = time.perf_counter()
+        estimate = estimate_training_memory(shape, _setup(target_modules=targets))
+        assert time.perf_counter() - start < 1.0
+        assert _bytes(estimate)["adapter"] == MAX_TARGET_MODULES * 2 * (8 + 8) * 4
+
+    def test_a_layer_matched_by_two_targets_counts_once(self) -> None:
+        estimate = estimate_training_memory(
+            _tiny(), _setup(target_modules=["q_proj", "self_attn.q_proj"])
+        )
+        assert _bytes(estimate)["adapter"] == 2 * (8 + 8) * 2 * 4
+
+    def test_past_the_kind_bound_the_config_formula_stands_in(self) -> None:
+        shape = model_shape(_TINY_CONFIG, header=self._kinds(4097))
+        assert shape.linear_layers is None
+        assert any("kinds of linear layer, past the bound" in note for note in shape.notes)
+
+    def test_too_many_or_too_long_targets_are_refused(self) -> None:
+        with pytest.raises(ValueError, match="at most 64"):
+            _setup(target_modules=[f"m{k}" for k in range(MAX_TARGET_MODULES + 1)])
+        with pytest.raises(ValueError, match="at most 256"):
+            _setup(target_modules=["x" * 257])
+
+    def test_a_run_spec_refuses_them_too(self) -> None:
+        from strata_forge.pipelines.finetune_runner import LoraSpec
+
+        with pytest.raises(ValueError, match="at most 64"):
+            LoraSpec(target_modules=tuple(f"m{k}" for k in range(MAX_TARGET_MODULES + 1)))
+        with pytest.raises(ValueError, match="at most 256"):
+            LoraSpec(target_modules=("x" * 257,))
+        assert LoraSpec(target_modules=tuple(f"m{k}" for k in range(MAX_TARGET_MODULES)))
 
 
 class TestTinyModelArithmetic:
@@ -374,14 +462,42 @@ class TestTinyModelArithmetic:
                 },
             ),
             (
+                # SFT casts QLoRA's trainable weights to bf16: the adapter, its gradient and both
+                # AdamW states at two bytes each; the adapter path keeps the bf16 dropout output.
                 {"adapter": "qlora"},
                 {
                     "weights": _QLORA_WEIGHTS,
-                    "adapter": 2048,
-                    "gradients": 2048,
-                    "optimizer": 4096,
+                    "adapter": 1024,
+                    "gradients": 1024,
+                    "optimizer": 2048,
                     "activations": 15 * (2 * _BLOCK + _ADAPTER_PATH),
                     "logits": 2100,
+                    "runtime": _GIB,
+                },
+            ),
+            (
+                # Without dropout a bf16 adapter on bf16 inputs saves nothing of its own.
+                {"adapter": "qlora", "lora_dropout": 0.0},
+                {
+                    "weights": _QLORA_WEIGHTS,
+                    "adapter": 1024,
+                    "gradients": 1024,
+                    "optimizer": 2048,
+                    "activations": 15 * 2 * _BLOCK,
+                    "logits": 2100,
+                    "runtime": _GIB,
+                },
+            ),
+            (
+                {"method": "kto", "adapter": "qlora"},
+                {
+                    "weights": _QLORA_WEIGHTS,
+                    "adapter": 1024,
+                    "gradients": 1024,
+                    "optimizer": 2048,
+                    "reference_weights": 0,
+                    "activations": 15 * (2 * _BLOCK + _ADAPTER_PATH),
+                    "logits": 1800,
                     "runtime": _GIB,
                 },
             ),
@@ -546,6 +662,13 @@ class TestTinyModelArithmetic:
             assert four[name] == 4 * (one[name] or 0)
         for name in ("weights", "adapter", "gradients", "optimizer", "runtime"):
             assert four[name] == one[name]
+
+    def test_dropout_blocks_keep_their_masks(self) -> None:
+        setup = _setup(adapter="none")
+        plain = _bytes(estimate_training_memory(_tiny(), setup))["activations"]
+        masked = estimate_training_memory(_tiny(model_type="gpt2"), setup)
+        assert _bytes(masked)["activations"] == (plain or 0) + 15 * 2 * (2 * 8)
+        assert any("dropout masks are counted" in a for a in masked.assumptions)
 
     def test_an_ungated_mlp_saves_half_the_mlp_values(self) -> None:
         header = {
