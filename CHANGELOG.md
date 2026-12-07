@@ -72,6 +72,30 @@ to `dev`; cutting a release renames that heading to the version and its date (se
   at spec load. `models_in_order` lists each model the run loads (role, commit, engine, dtype,
   tensor-parallel size), one at a time, for a memory estimate. The existing runners, their specs
   and their reports are unchanged.
+- `strata_forge.pipelines.dataset_save_runner`: a dataset save runs one read-only SQL statement
+  over pinned Parquet (each source a Hub dataset repo at a full commit, one split and its files,
+  read as one named view) with DuckDB on the user's machine, and pushes the result as one split of
+  a private dataset repo in ONE commit on a known parent: `data/<split>-NNNNN-of-NNNNN.parquet`
+  (replacing only that split's previous shards), `saves/<split>/query.sql`,
+  `saves/<split>/manifest.json` (kind `dataset_save`) and the card with the split's `data_files`
+  merged into the card's default config; every other split carries over. The output repo may be a
+  source (a new version of a dataset, its head still the pinned commit); an existing split is
+  replaced only when the save read it. Every source file must belong to its declared split at its
+  commit (the card's `data_files`, matched without backtracking, else Hub shard naming at the full
+  path). The engine
+  runs with external access off, only the downloaded files and the output directory allowed, a
+  bounded spill directory and its configuration locked. Held-out sources need a held-out output
+  split; an empty result, one past `row_cap` or past `max_output_bytes` (checked while written) is
+  refused and creates no repo. The receipt records the commit, rows, bytes, files and columns;
+  engine errors are reported by class and a fixed explanation only.
+- `strata_forge.datasets.readonly_sql.validate_read_only_sql`: the web app's read-only SQL
+  validator, ported rule for rule (one `SELECT` / `WITH` / `SUMMARIZE` over named relations only),
+  which also refuses `error()` and `PIVOT` / `UNPIVOT`.
+- `HFHubClient.repo_head` (visibility and head commit, `None` for a missing repo, where
+  `head_commit` raises) and `HFHubClient.commit_staged(deletions=)` (paths removed in the same
+  commit as the staged files).
+- The `[query]` extra (`duckdb>=1.2,<2`), included in `[all]`, and the `query,storage` leg of the
+  clean-install matrix with a smoke check of the locked engine.
 
 ## [0.9.0] - 2026-11-19
 

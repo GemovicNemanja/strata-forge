@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-__all__ = ["HFHubClient", "RemoteFile", "RepoType", "StagedFile", "git_blob_oid"]
+__all__ = ["HFHubClient", "RemoteFile", "RepoHead", "RepoType", "StagedFile", "git_blob_oid"]
 
 
 type RepoType = Literal["model", "dataset", "space"]
@@ -89,6 +89,19 @@ class RemoteFile:
     size: int
     blob_id: str | None
     lfs_sha256: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RepoHead:
+    """What :meth:`HFHubClient.repo_head` reads: visibility and the default branch's commit."""
+
+    private: bool
+    commit: str | None
+
+
+def _repo_not_found(exc: BaseException) -> bool:
+    # Matched by name so the check holds whichever module path the Hub client exports it from.
+    return any(cls.__name__ == "RepositoryNotFoundError" for cls in type(exc).__mro__)
 
 
 class HFHubClient:
@@ -218,6 +231,22 @@ class HFHubClient:
         api = self._api()
         info: Any = await asyncio.to_thread(api.repo_info, repo_id=repo_id, repo_type=repo_type)
         return bool(getattr(info, "private", False))
+
+    async def repo_head(self, repo_id: str, *, repo_type: RepoType = "model") -> RepoHead | None:
+        """The repo's visibility and head commit, or ``None`` when it does not exist (or the
+        credential cannot see it). Any other failure is raised."""
+        api = self._api()
+        try:
+            info: Any = await asyncio.to_thread(api.repo_info, repo_id=repo_id, repo_type=repo_type)
+        except Exception as exc:
+            if _repo_not_found(exc):
+                return None
+            raise
+        sha: Any = getattr(info, "sha", None)
+        return RepoHead(
+            private=bool(getattr(info, "private", False)),
+            commit=sha if isinstance(sha, str) and sha else None,
+        )
 
     async def delete_repo(
         self,
@@ -469,8 +498,12 @@ class HFHubClient:
         repo_type: RepoType = "model",
         commit_message: str,
         parent_commit: str | None = None,
+        deletions: Sequence[str] = (),
     ) -> str:
         """Commit files staged by :meth:`stage_file` in ONE commit.
+
+        ``deletions`` are repo paths removed in the same commit (a split's previous shards that the
+        staged files replace), so the commit is the whole change or nothing.
 
         A file the repo's ``.gitignore`` excludes is refused (``ValueError``) rather than left
         out. ``parent_commit`` makes the Hub refuse the commit when the branch head is no longer
@@ -489,10 +522,14 @@ class HFHubClient:
             )
             raise ValueError(msg)
         api = self._api()
+        operations: list[Any] = [f.addition for f in staged]
+        if deletions:
+            hf_mod = self._import_hf()
+            operations += [hf_mod.CommitOperationDelete(path_in_repo=path) for path in deletions]
         kwargs: dict[str, Any] = {
             "repo_id": repo_id,
             "repo_type": repo_type,
-            "operations": [f.addition for f in staged],
+            "operations": operations,
             "commit_message": commit_message,
         }
         if parent_commit is not None:

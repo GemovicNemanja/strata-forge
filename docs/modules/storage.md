@@ -224,6 +224,9 @@ commit = await hub.commit_staged(
 )
 # What the repo holds at a revision: size, git object id, LFS SHA-256.
 files = await hub.paths_info("me/llama-sft", ["model.safetensors"], revision=commit)
+# Visibility and head commit, or None when the repo does not exist (no repo is created).
+head = await hub.repo_head("me/run-results", repo_type="dataset")
+# commit_staged(..., deletions=[...]) removes repo paths in the same commit as the staged files.
 ```
 
 ### Convenience push/pull

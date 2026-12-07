@@ -24,7 +24,7 @@ shape every other piece converts into and out of.
 
 ## Boundaries
 
-- **Owns:** `schema.py`, `store.py`, `versioning.py`, `recipe.py`, `stores/`,
+- **Owns:** `schema.py`, `store.py`, `versioning.py`, `recipe.py`, `readonly_sql.py`, `stores/`,
   `hf_bridge.py` (2.3.2), `synthetic/` (2.3.3).
 - **Imports from inside `forge`:** `strata_forge.core` (errors, content_hash)
   and `strata_forge.llm` (for the synthetic primitives). Does NOT import
@@ -47,6 +47,11 @@ The module's `__init__.py` re-exports the supported surface:
   Pure: rows come from the caller's reader and generation from an injected `Generator`, so the
   module loads no model and opens no file. Its golden fixture (`tests/unit/datasets/recipe_golden.json`)
   is the app's browser-preview contract: change the semantics and regenerate it in the same change.
+- Read-only SQL: `validate_read_only_sql` and `is_relation_name` from
+  `strata_forge.datasets.readonly_sql`, a rule-for-rule port of the web app's browser validator
+  that also refuses `error()` and `PIVOT` / `UNPIVOT` (the app's port should follow). Pure (no
+  engine is imported). A rule change lands in both validators, with the same cases in both test
+  suites.
 - Synthetic-data primitives land alongside the rest of the synthetic
   helpers (see roadmap).
 

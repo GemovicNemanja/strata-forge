@@ -83,6 +83,13 @@ class Addition:
             return git_hash(handle.read())
 
 
+class Deletion:
+    """``CommitOperationDelete``: a path removed by the commit."""
+
+    def __init__(self, *, path_in_repo: str) -> None:
+        self.path_in_repo = path_in_repo
+
+
 class Hub:
     """One repo on a fake Hub. It outlives every ``HfApi`` built against it, so a re-run sees
     what an earlier attempt uploaded or committed."""
@@ -109,6 +116,7 @@ class Hub:
         module = types.ModuleType("huggingface_hub")
         module.HfApi = self.api  # type: ignore[attr-defined]
         module.CommitOperationAdd = Addition  # type: ignore[attr-defined]
+        module.CommitOperationDelete = Deletion  # type: ignore[attr-defined]
         return module
 
     def api(self, **kwargs: Any) -> Api:
@@ -183,18 +191,26 @@ class Api:
         self.hub.create_commit_calls += 1
         if self.hub.on_commit is not None:
             self.hub.on_commit(kwargs)
-        operations: list[Addition] = kwargs["operations"]
+        everything: list[Any] = kwargs["operations"]
+        operations: list[Addition] = [op for op in everything if isinstance(op, Addition)]
+        deletions = [
+            op.path_in_repo
+            for op in everything
+            if isinstance(op, Deletion) and op.path_in_repo in self.hub.trees[self.hub.head]
+        ]
         self.preupload_lfs_files(repo_id=kwargs["repo_id"], additions=operations, free_memory=False)
         changed = [
             op for op in operations if op._remote_oid is None or op._remote_oid != op._local_oid
         ]
-        if not changed:
+        if not changed and not deletions:
             return types.SimpleNamespace(oid=self.hub.head)
         parent = kwargs.get("parent_commit")
         if parent is not None and parent != self.hub.head:
             msg = "412 Precondition Failed: the branch head moved"
             raise RuntimeError(msg)
         tree = dict(self.hub.trees[self.hub.head])
+        for path in deletions:
+            del tree[path]
         for op in changed:
             if op._should_ignore:
                 continue  # left out of the commit without an error, as the library does

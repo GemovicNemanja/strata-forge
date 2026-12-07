@@ -68,6 +68,10 @@ inspect = ["inspect-ai>=0.3,<0.4"]
 # introduced; v2 and v3 are a different API surface, so the floor is the real constraint here.
 langfuse = ["langfuse>=4.0,<5"]
 hf = ["datasets>=4.0,<6"]
+# A dataset save runs read-only SQL over pinned Parquet on the user's machine. 1.2 is the first
+# release with `allowed_paths` / `allowed_directories`, which let the runner switch external
+# access off and still read the files it downloaded; a new major is checked before it is allowed.
+query = ["duckdb>=1.2,<2"]
 evals = ["nltk>=3.9,<4", "rouge-score>=0.1.2,<0.2"]
 # NumPy 2.4 supports Python 3.14; it is loaded only for numeric calibration operations.
 scoring = ["numpy>=2.4,<3"]
@@ -121,7 +125,7 @@ finetuning = [
     "bitsandbytes>=0.49,<1",
 ]
 all = [
-    "strata-forge[redis,multimodal,inspect,compute,serving,storage,finetuning,langfuse,hf,evals,scoring,rag,bedrock]",
+    "strata-forge[redis,multimodal,inspect,compute,serving,storage,finetuning,langfuse,hf,evals,scoring,rag,bedrock,query]",
 ]
 
 [project.scripts]
@@ -172,6 +176,8 @@ dev = [
     "numpy>=2.4,<3",
     # The evaluation runner reads and writes parquet; `datasets` brings it on a run's machine.
     "pyarrow>=21,<25",
+    # The dataset save runner's tests run real DuckDB over local Parquet.
+    "duckdb>=1.2,<2",
 ]
 
 # ----------------------------- ruff -----------------------------

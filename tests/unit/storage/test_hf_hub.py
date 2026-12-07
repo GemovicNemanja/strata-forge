@@ -118,6 +118,30 @@ class TestStagedCommit:
         assert hub.commits == [oid]
         assert hub.committed("config.json") == b"{}"
 
+    async def test_deletions_land_in_the_same_commit(
+        self, hub: fake_hub.Hub, tmp_path: Path
+    ) -> None:
+        client = HFHubClient(token="hf_x")
+        old = tmp_path / "old.json"
+        old.write_text("{}")
+        await client.commit_staged(
+            [await client.stage_file(old, "data/old.json", "me/m")], "me/m", commit_message="m"
+        )
+        new = tmp_path / "new.json"
+        new.write_text("[]")
+        head = hub.head
+        oid = await client.commit_staged(
+            [await client.stage_file(new, "data/new.json", "me/m")],
+            "me/m",
+            commit_message="m",
+            parent_commit=head,
+            deletions=["data/old.json"],
+        )
+        assert hub.commits[-1] == oid
+        assert hub.committed("data/new.json") == b"[]"
+        assert hub.committed("data/old.json") is None
+        assert hub.committed("data/old.json", head) == b"{}"
+
     async def test_a_regular_file_is_committed_from_the_bytes_that_were_hashed(
         self, hub: fake_hub.Hub, tmp_path: Path
     ) -> None:
@@ -339,6 +363,31 @@ class TestRepoLifecycle:
             ("add", {"path_in_repo": "manifest.json", "path_or_fileobj": "/o/m.json"}),
             ("delete", {"path_in_repo": "data/old-0.parquet"}),
         ]
+
+    async def test_repo_head_reads_visibility_and_commit_and_none_when_missing(
+        self, fake_hf: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = HFHubClient()
+        await client.create_repo("me/ds")
+        api = fake_hf["last_api"]
+
+        class RepositoryNotFoundError(OSError):
+            pass
+
+        def _info(**kw: Any) -> Any:
+            if kw["repo_id"] == "me/missing":
+                raise RepositoryNotFoundError("404")
+            if kw["repo_id"] == "me/broken":
+                raise RuntimeError("500")
+            return types.SimpleNamespace(private=True, sha="b" * 40)
+
+        monkeypatch.setattr(api, "repo_info", _info)
+        head = await client.repo_head("me/ds", repo_type="dataset")
+        assert head is not None
+        assert (head.private, head.commit) == (True, "b" * 40)
+        assert await client.repo_head("me/missing", repo_type="dataset") is None
+        with pytest.raises(RuntimeError):
+            await client.repo_head("me/broken", repo_type="dataset")
 
     async def test_upload_files_refuses_an_empty_commit(self, fake_hf: dict[str, Any]) -> None:
         del fake_hf
