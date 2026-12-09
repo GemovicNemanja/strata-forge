@@ -108,6 +108,13 @@ to `dev`; cutting a release renames that heading to the version and its date (se
 - The `[query]` extra (`duckdb>=1.2,<2`), included in `[all]`, and the `query,storage` leg of the
   clean-install matrix with a smoke check of the locked engine.
 
+### Changed
+
+- `SSHBackend` runs its status, log, `read_file`, console and cancel commands under `bash -c`, as
+  it already ran launch and workdir setup: sshd hands each command to the account's login shell,
+  and a fish or tcsh login shell rejected their POSIX syntax, leaving a job unobservable and
+  uncancellable there. bash was already required.
+
 ## [0.9.0] - 2026-11-19
 
 ### Added

@@ -1874,8 +1874,13 @@ of them.
 ``pyproject.toml``, ``uv.lock`` and the source, so a re-lock that moves torch to
 another CUDA major, a wheel that needs a newer glibc, a new ``shutil.which`` or
 ``sudo -n`` program, or a program the SSH backend's remote scripts start that
-``REMOTE_COMMANDS`` does not list (the scripts are read from the string
-literals, never comments) fails until the contract is updated. A run installs
+``REMOTE_COMMANDS`` does not list fails until the contract is updated. The
+scripts are read from ``ssh.py`` and ``base.py``'s string literals, never
+comments, docstrings or error messages: a literal with shell syntax (a
+separator, a redirection, a newline, ``$(``, ``-c``), and the first argument of
+``_run_remote`` / ``_run_remote_bounded`` / ``_bash`` (a literal, or the
+literals assigned to the name passed there in the same function), whatever it
+contains. A command assembled any other way is not seen. A run installs
 the engine WITHOUT the lockfile, so the nightly clean install also checks that
 a fresh torch is still a build of ``gpu.cuda_major`` and that no freshly
 installed wheel needs a newer glibc than the leg's stack publishes. That job
@@ -2131,6 +2136,13 @@ launches it under ``nohup``, capturing the PID and exit code in
 files. ``status`` probes ``kill -0`` for liveness, then falls back
 to the exit-code file. ``cancel`` sends SIGTERM to the job's process
 group, gives it up to 10 s, then SIGKILL.
+
+Every command names its shell: ``bash -c`` with the script as one quoted
+argument (launch, workdir, private writes, status, logs, ``read_file``,
+console and cancel), or POSIX ``sh -c`` for the directory removal. sshd
+hands each command to the account's login shell, and a fish or tcsh login
+shell would reject the POSIX syntax the scripts use; quoted this way the
+login shell parses nothing but ``bash``/``sh``, ``-c`` and one argument.
 
 The workdir is made by one ``bash -c`` step under ``umask 077``: the
 remote root must be a directory owned by the login user and is

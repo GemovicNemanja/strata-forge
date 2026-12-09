@@ -250,15 +250,31 @@ _SHELL_BUILTINS = frozenset(
         "kill", "printf", "pwd", "set", "test", "then", "trap", "true", "umask", "unset", "while",
     }
 )  # fmt: skip
-_SHELL_SYNTAX = re.compile(r"[;|&>]|\$\(|\s-c\s")
+_SHELL_SYNTAX = re.compile(r"[;|&>\n]|\$\(|\s-c\s")
 _COMMAND_WORD = re.compile(
-    r"(?:^|;|&&|\|\||\||\$\(|\(\s|\{\s|\b(?:then|do|else)\s)\s*([A-Za-z_][\w.-]*)(?![\w.-]*=)"
+    r"(?:^|\n|;|&&|\|\||\||\$\(|\(\s|\{\s|\b(?:then|do|else)\s)\s*([A-Za-z_][\w.-]*)(?![\w.-]*=)"
 )
+# The calls whose first argument is a whole remote command, however plain it looks.
+_COMMAND_CALLS = frozenset({"_run_remote", "_run_remote_bounded", "_bash"})
+
+
+def _text(node: ast.AST) -> str | None:
+    """A string literal's text, an f-string's interpolations read as ``@`` (which no command word
+    starts with); None for anything else."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(str(v.value) if isinstance(v, ast.Constant) else " @ " for v in node.values)
+    return None
 
 
 def _shell_strings(path: Path) -> list[str]:
-    """The string literals of ``path`` that are shell, never its comments, docstrings or error
-    messages. An f-string's interpolations read as ``@``, which no command word starts with."""
+    """The shell in ``path``'s string literals, never its comments, docstrings or error messages.
+
+    Two kinds of literal count: one that contains shell syntax (a separator, a redirection, a
+    newline, ``$(``, ``-c``), and the first argument of a call in :data:`_COMMAND_CALLS` whatever it
+    contains, or the literals assigned to the name passed there within the same function.
+    """
     tree = ast.parse(path.read_text(encoding="utf-8"))
     parent = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
     docstrings = {
@@ -281,23 +297,41 @@ def _shell_strings(path: Path) -> list[str]:
                 return True
         return False
 
+    def enclosing_function(node: ast.AST) -> ast.AST:
+        while id(node) in parent:
+            node = parent[id(node)]
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                return node
+        return tree
+
+    commands: list[str] = []
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call) or not call.args:
+            continue
+        func = call.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+        if name not in _COMMAND_CALLS:
+            continue
+        arg = call.args[0]
+        if (text := _text(arg)) is not None:
+            commands.append(text)
+        elif isinstance(arg, ast.Name):
+            for assign in ast.walk(enclosing_function(call)):
+                if (
+                    isinstance(assign, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == arg.id for t in assign.targets)
+                    and (text := _text(assign.value)) is not None
+                ):
+                    commands.append(text)
+
     parts = {id(v) for n in ast.walk(tree) if isinstance(n, ast.JoinedStr) for v in n.values}
     texts: list[str] = []
     for node in ast.walk(tree):
-        if is_message(node):
+        if id(node) in docstrings or id(node) in parts or is_message(node):
             continue
-        if isinstance(node, ast.JoinedStr):
-            texts.append(
-                "".join(str(v.value) if isinstance(v, ast.Constant) else " @ " for v in node.values)
-            )
-        elif (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and id(node) not in docstrings
-            and id(node) not in parts
-        ):
-            texts.append(node.value)
-    return [t for t in texts if _SHELL_SYNTAX.search(t)]
+        if (text := _text(node)) is not None and _SHELL_SYNTAX.search(text):
+            texts.append(text)
+    return texts + commands
 
 
 def _commands(texts: list[str]) -> set[str]:
@@ -310,6 +344,7 @@ def test_the_command_scan_sees_a_new_program() -> None:
         "timeout",
     }
     assert _commands(["bash -c @"]) == {"bash"}
+    assert _commands(["set -e\nstat @\ntrue"]) == {"stat"}
 
 
 def test_the_ssh_scripts_use_exactly_the_remote_commands() -> None:

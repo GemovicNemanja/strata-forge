@@ -139,6 +139,10 @@ _OVERRIDE_TOKEN = re.compile(
 _OVERRIDE_FLAG = "--write-override"
 
 
+class SmokeSkipped(Exception):  # noqa: N818 -- an outcome, not an error
+    """A check that cannot judge this machine; reported as skipped, never as passed."""
+
+
 class SmokeError(RuntimeError):
     """A check that ran to completion and found the wrong thing."""
 
@@ -404,10 +408,12 @@ def check_runner_glibc(extras: set[str]) -> None:
     on x86_64 only; the aarch64 floors are held by the lockfile test alone.
     """
     if not sys.platform.startswith("linux"):
-        return
+        msg = f"glibc applies to Linux only; this is {sys.platform}"
+        raise SmokeSkipped(msg)
     published = glibc_floor_for(extras, platform.machine())
     if published is None:
-        return
+        msg = f"no published glibc floor for these extras on {platform.machine()}"
+        raise SmokeSkipped(msg)
     over: list[str] = []
     built_here: list[str] = []
     for dist in importlib.metadata.distributions():
@@ -451,6 +457,9 @@ def check_runner_cuda() -> None:
     if sys.platform.startswith("linux") and not built:
         msg = f"torch {torch.__version__} on Linux is not a CUDA build"
         raise SmokeError(msg)
+    if not built:
+        msg = f"torch {torch.__version__} on {sys.platform} is not a CUDA build"
+        raise SmokeSkipped(msg)
     expected = runner_requirements().gpu.cuda_major
     if built and int(built.split(".")[0]) != expected:
         msg = (
@@ -2050,11 +2059,15 @@ def run_checks(checks: list[tuple[str, Callable[[], None]]]) -> int:
     stray ``sys.exit(0)`` would end the run green with the remaining checks never run.
     """
     failures = 0
+    skipped = 0
     executed = 0
     for name, check in checks:
         executed += 1
         try:
             check()
+        except SmokeSkipped as exc:
+            skipped += 1
+            print(f"skip  {name}: {exc}")
         except (Exception, SystemExit) as exc:
             failures += 1
             print(f"FAIL  {name}")
@@ -2065,7 +2078,8 @@ def run_checks(checks: list[tuple[str, Callable[[], None]]]) -> int:
     if not checks or executed != len(checks):
         annotate("error", "clean install", f"ran {executed} of {len(checks)} checks")
         return 1
-    print(f"{failures} of {executed} failed" if failures else f"all {executed} checks passed")
+    passed = executed - failures - skipped
+    print(f"{passed} passed, {failures} failed, {skipped} skipped of {executed}")
     return 1 if failures else 0
 
 

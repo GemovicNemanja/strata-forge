@@ -264,6 +264,19 @@ class TestGlibc:
         with pytest.raises(smoke.SmokeError, match=re.escape("newlib==1.0 needs glibc 2.34")):
             smoke.check_runner_glibc({"serving", "storage", "hf"})
 
+    def test_off_linux_the_check_is_skipped(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(smoke.sys, "platform", "darwin")
+        with pytest.raises(smoke.SmokeSkipped, match="Linux only"):
+            smoke.check_runner_glibc({"storage"})
+
+    def test_an_architecture_with_no_floor_is_skipped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._installed(monkeypatch)
+        monkeypatch.setattr(smoke.platform, "machine", lambda: "riscv64")
+        with pytest.raises(smoke.SmokeSkipped, match="riscv64"):
+            smoke.check_runner_glibc({"storage"})
+
     def test_a_wheel_built_here_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self._installed(monkeypatch, ("native", "cp314-cp314-linux_x86_64"))
         with pytest.raises(smoke.SmokeError, match="built from source"):
@@ -362,6 +375,18 @@ class TestRunChecks:
 
     def test_an_empty_plan_is_a_failure(self) -> None:
         assert smoke.run_checks([]) == 1
+
+    def test_a_skipped_check_is_reported_as_skipped_not_passed(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def skip() -> None:
+            raise smoke.SmokeSkipped("not this machine")
+
+        assert smoke.run_checks([("a", lambda: None), ("b", skip)]) == 0
+        out = capsys.readouterr().out
+        assert "skip  b: not this machine" in out
+        assert "ok    b" not in out
+        assert "1 passed, 0 failed, 1 skipped of 2" in out
 
 
 class TestBindingOnly:

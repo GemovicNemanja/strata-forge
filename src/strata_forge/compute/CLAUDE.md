@@ -158,6 +158,11 @@ or :class:`ValueError` for input validation.
   readable by every user on the host in ``/proc/<pid>/cmdline``
   while it runs; file contents go over the channel's stdin
   (``_run_remote(..., stdin=...)``), never a heredoc.
+- **Name the shell in every remote command.** sshd hands a command to
+  the account's login shell, which may be fish or tcsh; wrap a script
+  in ``_bash`` (``bash -c`` with one ``shlex``-quoted argument) or
+  POSIX ``sh -c``. A test sends a whole job lifecycle and refuses any
+  other command shape.
 - **Never block the event loop in async methods.** Subprocess
   spawning goes through ``asyncio.create_subprocess_exec``;
   ``asyncssh`` is async-native; SkyPilot's sync calls (when
@@ -175,6 +180,9 @@ or :class:`ValueError` for input validation.
   SSH scripts, ``backends/ssh.py``'s ``REMOTE_COMMANDS``) in the same
   change. ``tests/unit/compute/test_requirements.py`` enforces exactly
   those: the lockfile-derived values, those two lookups in the source,
-  and the remote scripts' programs against ``REMOTE_COMMANDS`` against
-  the published ``ssh_backend`` tools. A binary run any other way is
+  and the remote scripts' programs (string literals with shell syntax,
+  and literals passed to ``_run_remote`` / ``_run_remote_bounded`` /
+  ``_bash`` directly or through a name assigned in the same function)
+  against ``REMOTE_COMMANDS`` against the published ``ssh_backend``
+  tools. A command assembled any other way, or a binary run any other way, is
   not caught, so add it by hand.
