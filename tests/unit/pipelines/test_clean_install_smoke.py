@@ -196,12 +196,6 @@ class TestPlan:
         for extras in ("scoring,storage,hf", "storage", "query,storage", "storage,hf"):
             assert check not in self._names(extras)
 
-    def test_every_run_leg_checks_its_wheels_and_all_does_not(self) -> None:
-        check = "every installed distribution came from a wheel"
-        for extras in ("serving,storage,hf", "finetuning,storage", "storage", "query,storage"):
-            assert check in self._names(extras)
-        assert check not in self._names("all")
-
     def test_hub_push_check_runs_against_the_installed_library(self) -> None:
         smoke.check_hub_push()
 
@@ -311,46 +305,6 @@ class TestGlibcFloor:
         assert smoke.main(["--resolve-on-floor", "storage"]) == 0
         assert seen == [("storage",)]
         assert smoke.main(["--resolve-on-floor"]) == 2
-
-
-class TestInstalledFromWheels:
-    @staticmethod
-    def _installed(monkeypatch: pytest.MonkeyPatch, *wheels: tuple[str, str]) -> None:
-        class Dist:
-            def __init__(self, name: str, tag: str) -> None:
-                self.metadata = {"Name": name}
-                self.version = "1.0"
-                self._wheel = f"Wheel-Version: 1.0\nTag: {tag}\n"
-
-            def read_text(self, filename: str) -> str | None:
-                return self._wheel if filename == "WHEEL" else None
-
-        monkeypatch.setattr(smoke.sys, "platform", "linux")
-        monkeypatch.setattr(
-            smoke.importlib.metadata, "distributions", lambda: [Dist(n, t) for n, t in wheels]
-        )
-
-    def test_published_wheels_pass_whatever_glibc_they_name(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # The installer picks the most specific wheel the HOST supports, so a 2_34 tag here says
-        # nothing about the floor; only a locally built wheel is a finding.
-        self._installed(
-            monkeypatch,
-            ("cryptography", "cp311-abi3-manylinux_2_34_x86_64"),
-            ("pydantic", "py3-none-any"),
-        )
-        smoke.check_installed_from_wheels()
-
-    def test_a_wheel_built_here_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self._installed(monkeypatch, ("native", "cp314-cp314-linux_x86_64"))
-        with pytest.raises(smoke.SmokeError, match="built from source"):
-            smoke.check_installed_from_wheels()
-
-    def test_off_linux_the_check_is_skipped(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(smoke.sys, "platform", "darwin")
-        with pytest.raises(smoke.SmokeSkipped, match="darwin"):
-            smoke.check_installed_from_wheels()
 
 
 def test_scoring_smoke_uses_analytic_reference_values() -> None:

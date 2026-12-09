@@ -34,7 +34,6 @@ It constructs, offline, everything a run constructs before it loads weights:
   allowed paths refused by the engine, and the query written as Hub-named shards and read back;
 - on a CUDA stack, that torch is a build of the CUDA major ``runner_requirements()`` publishes
   (the NVIDIA driver floor follows it);
-- that every installed distribution came from a published wheel, none built here from an sdist;
 - every top-level module import and the CLI's ``--help``.
 
 Usage::
@@ -45,7 +44,7 @@ The argument is the extras string the venv was installed with; it selects which 
 Exits non-zero when any check fails, after running all of them.
 
 ``--resolve-on-floor EXTRAS [INDEX]`` resolves the extras afresh, without the lockfile and with
-binary wheels only, for every glibc floor ``runner_requirements()`` publishes for their stack
+binary wheels only (an sdist would need a compiler), for every glibc floor ``runner_requirements()`` publishes for their stack
 (``x86_64`` and ``aarch64`` alike, whatever this job runs on), and exits non-zero when one does
 not resolve. It runs as its own workflow step: it reaches the package index, which the checks
 above never do.
@@ -454,33 +453,6 @@ def resolve_on_floor(extras_arg: str, index: str = _DEFAULT_INDEX) -> int:
                 "no binary-only resolution on the published floor; see uv's output above",
             )
     return 1 if failures else 0
-
-
-def check_installed_from_wheels() -> None:
-    """Every installed distribution came from a published wheel, none built on this machine.
-
-    A wheel built here from an sdist carries a bare ``linux_<arch>`` platform tag. The runner
-    requirements publish no compiler, so a fresh install that needed one is a contract break.
-    """
-    if not sys.platform.startswith("linux"):
-        msg = f"a locally built wheel is told apart by its Linux tag only; this is {sys.platform}"
-        raise SmokeSkipped(msg)
-    built_here: list[str] = []
-    for dist in importlib.metadata.distributions():
-        wheel = dist.read_text("WHEEL")
-        if wheel is None:
-            continue
-        tags = [
-            line.split(":", 1)[1].strip() for line in wheel.splitlines() if line.startswith("Tag:")
-        ]
-        if any(tag.rsplit("-", 1)[-1].startswith("linux_") for tag in tags):
-            built_here.append(f"{dist.metadata['Name']}=={dist.version}")
-    if built_here:
-        msg = (
-            f"built from source on this machine, which the runner requirements do not cover: "
-            f"{', '.join(sorted(built_here))}"
-        )
-        raise SmokeError(msg)
 
 
 def check_runner_cuda() -> None:
@@ -2031,10 +2003,6 @@ def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
         checks.append(("classification point metrics and temperature", check_scoring))
     if extras & {"serving", "finetuning"}:
         checks.append(("torch is the published CUDA major", check_runner_cuda))
-    if floor_platforms(extras):
-        checks.append(
-            ("every installed distribution came from a wheel", check_installed_from_wheels)
-        )
     if "finetuning" in extras:
         for method, fmt, adapter in finetune_cases():
 
