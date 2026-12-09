@@ -272,8 +272,11 @@ The package ships these runners over that plumbing:
 ``finetune_runner`` (train with :mod:`strata_forge.training`, push the
 adapter or merged model to the Hub), ``plugin_runner`` (run an
 operator-allow-listed plugin build in a credential-free child process; see
-[plugins.md](plugins.md)) and ``recipe_runner`` (execute a dataset recipe
-revision and push the dataset it makes). All read an inert JSON spec from
+[plugins.md](plugins.md)), ``recipe_runner`` (execute a dataset recipe
+revision and push the dataset it makes), ``hub_push_runner`` (push a
+checked folder on the machine to a repo in one commit) and
+``dataset_save_runner`` (run one read-only SQL query over pinned Parquet and
+push the result). All read an inert JSON spec from
 ``STRATA_RUN_CONFIG``, take the Hugging Face token only from the private
 secrets file the backend wrote beside the job, and append the same ``ProgressEvent`` stream to
 ``FORGE_PROGRESS_PATH`` — so an orchestrator reads one protocol regardless
@@ -804,6 +807,267 @@ summary holds no value. The ``end`` event carries ``rows``,
 ``synthetic_rows``, ``excluded`` and ``splits``; its message is
 ``<repo>@<commit>`` (``preview`` for a preview).
 
+### Hub push runner (`hub_push_runner`)
+
+``python -m strata_forge.pipelines.hub_push_runner`` pushes a folder that is
+already on the machine (a model saved there, a run's outputs) to a Hugging
+Face repo as ONE commit, so its bytes go from the machine to the Hub and never
+through the control plane. ``HubPushSpec`` names an absolute ``folder``, the
+destination ``repo_id`` (``owner/name``) and ``repo_type`` (``model`` or
+``dataset``), ``private`` (default true: a public destination is refused,
+checked before the first upload and again at the commit; false is an explicit
+choice of a public repo), a one-line ``commit_message`` (at most 200
+characters), an optional ``parent_commit`` (a full commit id) and
+``expected``: the files a control plane checked, at most ``MAX_FILES`` (256)
+totalling at most ``MAX_TOTAL_BYTES`` (10 GB decimal), each a relative
+``path``, ``size`` and ``mtime_ns``. The commit holds exactly those files;
+nothing else in the folder is read. The runner never creates or deletes a
+repo, and needs the account's write token.
+
+- **Paths and folder.** A path may not be absolute or hold a ``..``, ``.``,
+  empty segment, backslash or control character, and may not look like a
+  credential: a segment that is ``.env`` or ``.env.*``, ``.ssh/``, ``.git/``,
+  ``.netrc``, ``*.pem``, or an SSH key (``id_rsa*``, ``id_dsa*``,
+  ``id_ecdsa*``, ``id_ed25519*``, with their ``.pub`` halves); a model file
+  such as ``id_to_label.json`` passes. The folder may not be ``/``, the home
+  directory, a system directory (``/usr``, ``/etc``, ``/var`` and the rest) or
+  an ancestor of one, nor lie inside ``/etc``, ``/proc``, ``/sys``, ``/dev`` or
+  ``/boot``; when the home directory cannot be determined, the root and the
+  system directories are still refused.
+- **The folder is checked again first.** Each expected file must resolve to a
+  regular file with a single link inside the folder (a symlink whose target
+  leaves it, a hard link, a FIFO or a directory is refused; a symlink inside
+  it is pushed as its target) with the recorded size and modification time.
+  Any difference refuses the push before a byte is sent, naming up to five of
+  the files. The runner also records each file's inode change time here and
+  holds every later re-check to it, so a rewrite that keeps the size and puts
+  the modification time back is caught: the Hub records the hash a push
+  declares for a large file, not one of the bytes it received, so the commit
+  check alone could not see it.
+- **What may be pushed.** A file matching ``PICKLE_WEIGHT_PATTERNS`` (formats
+  that can run code when loaded; the list the plugin runner never downloads)
+  is refused in every push, and so is a file whose content is a pickle (a
+  leading ``0x80`` protocol opcode) or a ZIP archive holding a ``.pkl``
+  member, whatever its name. The opcode sniff sees protocol 2 and later
+  (every pickle ``torch.save`` and Python 3 write by default); an older text
+  protocol is caught by name only. Nothing in Strata calls ``torch.load`` or
+  unpickles a pushed file. In a ``model`` push safetensors is the only weight
+  format: every other suffix in ``MODEL_WEIGHT_SUFFIXES`` (``.gguf``,
+  ``.onnx``, ``.msgpack`` and the rest) is refused, at least one
+  ``.safetensors`` file is required, and every ``.safetensors`` header must
+  parse (an 8-byte length of at most 100 MB within the file, then a JSON
+  object).
+- **Staged, then one commit.** Each file is staged without a commit
+  (``HFHubClient.stage_file``: hashed, and its content uploaded when the Hub
+  stores it in LFS or Xet). A file the repo's ``.gitignore`` excludes is
+  refused by name, since the Hub library would otherwise leave it out of the
+  commit silently. A small file the Hub keeps in git is carried inline by the
+  commit; its bytes are read once at staging, checked against the hash and
+  committed from memory, so the commit cannot pick up a later rewrite. Each
+  file is checked again after its own upload (same inode, size and
+  modification time), and every file and the destination's visibility are
+  checked once more before the commit.
+- **The commit.** The head is read first. When the Hub reported the head
+  already holding every staged file unchanged, or (with a ``parent_commit``)
+  the head moved, what the head holds is read: if it holds exactly these
+  files, no commit is requested and the outcome is ``already_present`` (an
+  earlier attempt's commit, or content that was there all along); otherwise a
+  moved head is refused. The decision is the runner's, made before any request,
+  never inferred from the Hub's answer. Otherwise, before the request the
+  workdir's ``receipt.json`` records ``outcome`` ``commit_requested`` and a
+  ``phase`` event carries ``commit_requested`` 1; ``HFHubClient.commit_staged``
+  makes the commit, on ``parent_commit`` when the spec names one. An answer
+  with no commit id fails the run. Once the answer arrives the receipt records
+  the commit (``committed_unchecked``, with ``commit_sha``) and every file is
+  checked at it with the Hub's paths info (size, and the LFS SHA-256 or the git
+  object id); a stop during that check waits for it, as it does for the
+  request.
+- **Outcome.** ``committed``: the ``end`` event's message is
+  ``<repo>@<commit>`` with ``committed`` 1. ``already_present``: the message
+  is ``already present: <repo>@<head>`` with ``committed`` 0, and the
+  receipt's ``commit_sha`` is null while ``present_at`` names the head.
+  ``committed_unverified``: the commit was made but does not hold the files as
+  staged, or could not be checked; the receipt carries ``commit_sha``, the
+  ``parent_commit`` and ``differing`` (the paths that differ, or null when the
+  check could not run), and the run fails. The receipt
+  (``strata.push.receipt/v1``, ``kind`` ``hub_push``) also records the repo and
+  every file's path, size and SHA-256.
+- **Progress.** A ``start`` event (``files``, ``bytes_total``), then per file a
+  ``step`` event when its upload starts (``file_state`` 1) and when it is
+  staged (``file_state`` 2), each with ``file_index`` (its position in
+  ``expected``), ``file_bytes``, ``bytes_pushed`` and ``bytes_total``, the
+  path as the message, and ``step`` / ``total_steps`` as files staged of all
+  files; a file with no event yet is waiting. ``bytes_pushed`` advances when a
+  file is staged: the Hub library reports no byte count inside a file.
+- **Stop, failure and resume.** A failure or stop (SIGTERM) before the commit
+  request says ``stopped at <pushed> of <total> bytes, nothing was
+  committed`` and leaves no receipt. A stop that arrives while the commit
+  request is in flight cannot recall it: the runner waits for the answer and
+  reports it (``stop_requested`` in the receipt). A request whose answer is
+  lost fails the run with the outcome stated as unknown. Re-running the same
+  spec resumes: content the Hub already holds is not uploaded again, and a
+  commit an earlier attempt made is found and verified.
+- **The control plane's duty.**
+  - A job that ends with no ``end`` or ``error`` event after
+    ``commit_requested`` (killed while the request was in flight), or whose
+    receipt still says ``commit_requested``, has an UNKNOWN outcome: a commit
+    may have landed. The control plane must not report it as nothing
+    committed, and must not delete the repo, until it has read the repo's head
+    and compared it with the commit it expected, or re-run the same spec, which
+    does that verification.
+  - ``committed_unchecked`` (the job died during the check) and
+    ``committed_unverified`` name a commit that exists. The control plane must
+    neither register it as a version nor say nothing was committed: it shows
+    the commit and offers to revert the branch to ``parent_commit``.
+  - After a resume that ends ``already_present``, the version to register is
+    the one at ``present_at`` (the runner has verified every file there); a
+    model import registers that commit.
+  - Fine-tuning output folders hold Trainer pickles such as
+    ``training_args.bin``, ``optimizer.pt`` and ``rng_state.pth``. A control
+    plane building ``expected`` leaves every pickle-capable file out and lists
+    it to the person as left out, rather than sending a spec this runner
+    refuses whole.
+- **Machine.** It needs only the ``storage`` extra, a clean-install matrix leg
+  of its own.
+
+### Dataset save runner (`dataset_save_runner`)
+
+``python -m strata_forge.pipelines.dataset_save_runner`` runs one read-only SQL
+statement over pinned Parquet with DuckDB on the user's machine and pushes the
+result as one split of a dataset. A result too large for a browser therefore
+never passes through the control plane. It needs the ``[query]`` extra
+(``duckdb``) and ``[storage]``. ``DatasetSaveSpec`` carries:
+
+- ``sources``: one to ``MAX_SOURCES`` (8). Each is a Hub dataset repo
+  (``hf_repo_id``) at a full 40-character ``revision``, with its ``split``,
+  optional ``config`` / ``dataset_version``, and ``files``: the split's Parquet
+  paths at that commit (relative ``.parquet`` paths, at most 4,096). The
+  statement reads each source as one view named ``name``: a plain lowercase
+  name that is not a DuckDB catalog name, unique within the spec. A control
+  plane derives ``files`` from the dataset version it records, never from user
+  input. The runner still checks every file against the split at the commit
+  (below).
+- ``sql``: at most 32 KiB. It is validated when the spec is parsed by
+  [``validate_read_only_sql``](datasets.md#read-only-sql) over the source
+  names, so a statement that is not one read-only query over the views is
+  refused before anything is fetched.
+- ``output_repo_id``: a private dataset repo (refused when public) and
+  ``output_split`` (default ``train``). The output repo may be one of the
+  sources, for a new version of a dataset; the sources from that repo must
+  share one commit, and the repo's head must still be that commit when the run
+  starts (checked before any source is read). A save never overwrites a split
+  it did not read: an ``output_split`` that already exists in the output repo
+  (in the card's default config, or as Hub-named shards) is replaced only when
+  the save read that split from that repo THROUGH that config, as in "filter
+  ``train``, save it as the new ``train``"; reading ``train`` of another config
+  (``raw``, say) grants nothing. A sealed split name is the control plane's to refuse as an
+  output too.
+- ``row_cap``: default 100,000,000. At most one row past it is written, and a
+  larger result is refused, never cut.
+- ``max_output_bytes``: default 50 GiB, at most 1 TiB, at least 1 MiB. It
+  bounds the written result, which is checked every second while it is
+  written, the query being interrupted past it. It also bounds DuckDB's spill
+  directory (``max_temp_directory_size``).
+- ``memory_limit_mb`` and ``threads``: DuckDB's, unset for its defaults.
+- ``timeout_s``: default 6 h. The query is interrupted past it and on a
+  cancellation. The interrupted worker's exception is collected, so nothing
+  reports it.
+
+Held-out data stays held out, as in a [recipe](datasets.md#dataset-recipes).
+When any source's split is not classified ``train`` (``split_class``), the
+output split must be classified held out; every declared source counts as
+read. The split label is not taken on trust. At the pinned commit, every
+listed file must exist and must be a ``data_files`` file of that split, and of
+no other split, in the dataset card's chosen config (``config``, else the one
+marked default, else ``default``, else the only one). When the card has no
+``configs``, every file must be a Hub shard of that split at its full path,
+``data/<split>-NNNNN-of-NNNNN.parquet`` (a ``test/train-...`` file is not
+train). Card patterns are
+matched without backtracking, and a pattern over 1,024 characters or with a
+malformed class is refused. A protected or sealed repo, or a sealed
+split name, is the control plane's to refuse at admission; the runner reads
+exactly the pins it is given.
+
+The run proceeds in this order:
+
+1. It reads the output repo's visibility and head without creating it,
+   refuses a public one and, when the repo is also a source, one whose head is
+   no longer the pinned commit.
+2. It checks the sources, then downloads exactly their files at their commits
+   with the run's Hub credential into the job's working directory.
+3. It opens DuckDB in memory with extension autoinstall and autoload off,
+   creates one view per source over exactly its files, and then locks the
+   engine down:
+   - ``allowed_paths``: those files;
+   - ``allowed_directories``: the output directory;
+   - ``enable_external_access``: off;
+   - ``lock_configuration``: set.
+
+   From then on the engine itself refuses any other file or URL, ``ATTACH``,
+   ``INSTALL`` / ``LOAD`` and every setting change.
+4. The engine parses the statement again, and it must be exactly one
+   ``SELECT``. The result is written with ``COPY`` as zstd Parquet shards of
+   about ``SHARD_BYTES`` (512 MiB), renamed to
+   ``data/<split>-NNNNN-of-NNNNN.parquet``. A result with no rows is refused.
+   A stop (time or output cap) is checked before each of the worker's
+   statements, and the interrupt is repeated until the worker has stopped, so a
+   stop that lands between two statements still ends the next one.
+5. Only then is the output repo created private when missing.
+6. Every file is staged (``HFHubClient.stage_file``: a large shard's content
+   is uploaded now, and content the Hub already holds is not sent again), then
+   ONE commit (``HFHubClient.commit_staged`` with ``parent_commit`` and
+   ``deletions``) builds on the source's pinned commit when the output repo is a
+   source, else on the head read just before. The Hub refuses it when the head
+   has moved; when the parent already held exactly this content the Hub makes no
+   commit, and the receipt records ``already_present``. The commit writes:
+   - the shards, deleting exactly this split's previous Hub-named shards
+     (``data/<split>-\d{5}-of-\d{5}.parquet``) in the same commit;
+   - ``saves/<split>/query.sql``, the statement as UTF-8;
+   - ``saves/<split>/manifest.json``, kind ``dataset_save``: the SHA-256 of
+     the ``query.sql`` bytes committed, every source pin and file list,
+     ``holdout_sources``, the caps, and the output's rows, bytes, files and
+     columns with their DuckDB types;
+   - ``README.md``, with this split's ``data_files`` merged into the existing
+     card (``_dataset_card.merge_card``).
+
+   The split lands in the card's DEFAULT config: the config marked
+   ``default``, else the one named ``default``, else the only config, else a
+   new ``default`` config. That is the config the Hub's loaders read without a
+   name, and the receipt names it (``config``). The save never writes into
+   another config, even when a source was read through one: a config is part
+   of the dataset's layout, and choosing one other than the default from a
+   source's pin could place the split where no reader expects it. The merge
+   keeps every other key, split, config and the card's body, and lists the new
+   split by its exact file paths. A card with no ``configs`` gets one, listing
+   the repo's other Hub-named shard splits. The merge is refused in these
+   cases:
+   - another split or config would read a file the save writes, or lists a
+     file the save deletes;
+   - the output split already exists and the save did not read it;
+   - the repo holds data-like files a card with no ``configs`` does not
+     describe.
+
+   Every other file carries over unchanged.
+
+``receipt.json`` (``kind`` ``dataset_save``) records the output repo and the
+exact commit (``commit_oid``) and ``rows`` for the split. Its ``dataset_save``
+block holds:
+
+- ``split``, ``config``, ``held_out``, ``parent_commit`` and ``already_present``;
+- ``bytes`` and ``files``;
+- ``columns`` (at most 1,024, with ``columns_total``);
+- ``query_sha256``, ``holdout_sources`` and the source pins.
+
+No row value is in the receipt, the manifest or any message. ``PIVOT`` and
+``UNPIVOT`` are refused because they turn values into column names. An engine
+error is reported as its DuckDB class and a fixed explanation only
+(``engine_message``), never the engine's text, which can quote a value: a cast's
+input, an ``error()`` argument, an overflowing number, or the caret echo.
+Stages: checking the repo and the sources and downloading report
+``load_model``, the query ``run``, and the push ``push``. The ``end`` event
+carries ``rows``, ``bytes``, ``files`` and ``columns``, and its message is
+``<repo>@<commit>``.
+
 ### Evaluation runner
 
 ``strata_forge.pipelines.eval_runner`` scores pinned prediction files against a
@@ -1061,6 +1325,139 @@ criterion ids, an id may not be ``cases``, ``graded`` or ``coverage``, start wit
 ``agreement_``, end with ``_lower``, ``_upper`` or ``_unresolved``, or contain ``__``: any of
 them could overwrite another figure or make a key ambiguous. The machine needs
 ``strata-forge[serving,scoring,storage,hf]`` and a GPU for the judge.
+
+### Generate, then score (`generate_eval_runner`)
+
+``python -m strata_forge.pipelines.generate_eval_runner`` is one evaluation run that
+produces the outputs it scores. It composes three runners and changes none of them:
+the batch-inference runner generates, and the evaluation runner or the LLM grader
+scores, exactly as they would score files a user supplied. Its spec
+(``GenerateEvalSpec``) pins the gold split (``dataset_id``, a 40-hex
+``dataset_commit_sha``, ``dataset_config``, ``split``), names a required private
+``output_repo_id``, and carries exactly one of:
+
+- ``evaluation`` (gold labels): ``settings``, every ``EvalSettings`` field but
+  ``predictions`` and ``compare_to``, and ``systems``, the candidate first.
+- ``grading`` (graded): ``settings``, every ``GradeSettings`` field but ``outputs``,
+  and ``systems``, the candidate first.
+
+So the settings a control plane keeps for a suite are the settings the run scores
+with. Each system is one of two sources:
+
+- ``generate``: a ``SystemGeneration`` (``name``, ``model_id``, a 40-hex
+  ``model_revision``, ``template`` + ``column_mapping`` or ``prompt``, an optional
+  ``system_prompt``, ``hyperparams``), the batch-inference runner's own fields. A
+  gold-label system (``GeneratedPredictions``) also takes ``label_aliases`` and a
+  ``calibration_ref``, as a ``PredictionSource`` does. A gold-label evaluation
+  generates with a scoring engine (``hf_classify`` or ``hf_label_logits``); a graded
+  one with ``vllm_chat``. The run owns ``row_limit`` (every case is generated), the
+  case id (a scoring engine's ``hyperparams.id_column`` and a chat run's
+  ``id_column`` are the gold id column) and, for the chat engine, ``n`` (one output
+  per case: a declared ``n`` adds a sample index the grader refuses); a spec that sets
+  them is refused.
+- a pinned file: ``predictions`` (a ``PredictionSource``) or ``outputs`` (a
+  ``GradedOutput``), read as those runners read it. A control plane resolves "the
+  outputs of a batch run" to that run's results file at its pushed commit.
+
+At least one system is generated (a run that only reads pinned files is the
+evaluation runner's or the grader's). ``GenerateEvalSpec.model_validate`` checks
+everything a launch can know: each generation as a ``RunSpec`` (including the
+template's placeholder coverage), and the completed scoring settings with
+``EvalSettings`` / ``GradeSettings`` themselves, the generated files standing at a
+placeholder commit for that check only. ``generation_spec(system)`` and
+``scoring_spec(commit)`` return the runners' own specs. A criterion with a
+``gold_column`` is refused, because the grader reads human scores from each output
+file and a generated file has none. A generated gold-label system is held to the
+labels it can produce (``label_alias`` values, or ``label_tokens``): after
+``label_aliases`` each must be a declared label, and with ``calibration`` the prefix
+must be ``logit_`` and every declared label needs its own logit column. A trained
+verifier scored without an alias names its labels only when loaded, so it is checked
+by the scorer instead.
+
+The run has two passes:
+
+1. **Generate.** The generated systems run one at a time, in the order listed,
+   through the batch-inference runner, over every row of the pinned split at the
+   model's pinned commit, with results kept on the machine. After each one, whether
+   it succeeded or failed, its receipt and failed-row record are removed from the
+   working directory and its model server's ``serve.stdout.log`` /
+   ``serve.stderr.log`` are moved to ``logs/<system>/`` under the run's staging
+   directory: every server appends to those two files and a run reads the dtype it
+   served from the first line there, so each server, the judge's included, must
+   start with logs of its own (a log that cannot be moved, on a full disk say, is
+   left behind rather than failing the run or hiding its error). After a model server
+   (a chat system) exits and before another model loads (the next system's or the
+   judge's), the run waits up to 180 s for the memory of its own GPUs (those
+   ``CUDA_VISIBLE_DEVICES`` names, passed to ``nvidia-smi --id``, or every GPU when
+   it is unset) to fall back within 1 GiB of what it was just before that server
+   loaded. If it does not, the run emits a ``Warning:`` phase and goes on: the next
+   server checks its own memory as it starts and is the authority, and stopping would
+   discard everything generated. A scoring engine runs in this process and is
+   released there, so it is not waited on; a reading with any ``[N/A]`` value, or on
+   a machine that reports none, is unknown and is not waited on. Each system's
+   ``results.parquet`` and ``manifest.json`` are copied as they finish, and then all
+   of them are pushed in ONE commit to ``outputs/<system>/results.parquet`` and
+   ``outputs/<system>/manifest.json``. A row whose generation failed stays in the
+   file with its ``error``. A push that reports no commit fails the run, since the
+   files could not be pinned.
+2. **Score.** The scoring settings are completed with each generated file at that
+   commit (a gold-label system reads ``item_id`` / ``pred`` / ``overflow`` and the
+   ``logit_<label>`` columns; a graded one reads ``output`` / ``error``, joined by
+   ``custom_id`` = the gold id as text, or by position without a gold id column,
+   admitted through the generated manifest as for any batch run), and the evaluation
+   runner or the grader runs on them. It pushes its report in a second commit, which
+   the ``end`` event names (``<repo>@<commit>``). The report records the commit it
+   read each generated file at (its per-system pins); a reader, a later attempt
+   included, reads the outputs there and never at the report's own commit, which a
+   push to the same repo in between could have changed.
+
+The reports are ``strata.eval.report/v1`` and ``strata.eval.grades/v1`` unchanged, and
+so are their rules: a generation that failed for a case is the grader's
+``output_missing``, counted in coverage and never a pass, and a read below full
+coverage is ``unresolved`` and decides no gate. Stable case ids (the gold id
+column, else the position in the pinned split) are what lets a later attempt
+regenerate only the unscored cases.
+
+What a control plane owes the run:
+
+- **The output repo is protected data.** It holds generated outputs over the gold
+  split, which may be a sealed one, so the control plane registers it as a protected
+  repo before launch, and every read of it in a browser goes through the same
+  admission as the split itself.
+- **The launch body is bounded.** A system that renders compiled prompt builds
+  carries each build inline in this spec, so several builds can approach a launch
+  size limit (strata-server bounds a launch body at 65,536 bytes); the control plane
+  measures the composed spec, not only the request that named the builds.
+
+The run refuses to start without a write token, since the scorer reads the
+generated files back at a Hub commit. A graded run that generates and names a gold
+``id_column`` checks that the column holds text before any GPU time is spent: a
+generated row is named by its id as text and the grader joins ids type-exactly, so
+integer ids would leave every generated output unjoined. The receipt is the
+scorer's; each generation's own receipt and failed-row record are removed when it
+finishes.
+
+``models_in_order(spec)`` lists every model the run loads, in load order, as
+``ModelLoad`` records (``role`` ``generate`` or ``judge``, ``system``, ``model_id``,
+``commit``, ``engine``, the requested ``dtype`` and ``tensor_parallel_size``): each
+generated system's, then the judge's. Only one is loaded at a time, and after a
+model server the run waits for its memory to come back before the next, so a memory
+estimate is the largest of them, not their sum.
+
+**Progress** is one stream. Every event carries ``pipeline_pass`` in its metrics
+(``1`` = generate, ``2`` = score; ``PIPELINE_PASSES`` names them), except the final
+``end``, which is the scorer's, unchanged (its message and headline metrics are what
+a control plane records). There is one ``start``, emitted when the first generated
+system has counted its rows: ``total_steps`` is that count times the number of
+generated systems. Generation ``step`` events count outputs across every generated
+system (``step`` of ``total_steps``, repeated as ``generated`` of ``to_generate``),
+name the system (``system``, 1-based, of ``systems``), keep the batch runner's own
+per-system counts and throughput, and each system's final tally (``succeeded``,
+``failed``, ``overflow``) closes its stretch. Scoring ``step`` events are the
+scorer's own (populations scored, or judge answers); the scorer's ``start`` is not
+repeated. Stages never move backwards: writing a generated system's results is part
+of ``run``, and only the report upload reaches ``push``. The machine needs what both
+passes need: ``strata-forge[serving,scoring,storage,hf]`` and a GPU.
 
 ### Fine-tuning pins, checks and manifest
 

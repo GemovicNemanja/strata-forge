@@ -40,13 +40,20 @@ until ``train()`` is called.
   dataset-shape declaration. Together they let a caller holding a
   JSON job spec (an orchestrator, a CLI, a launch form) drive
   training without writing Python.
+- :func:`model_shape` / :class:`ModelShape` / :class:`TrainingSetup` /
+  :func:`estimate_training_memory` / :func:`estimate_inference_memory`
+  (``memory.py``) — a run's peak GPU memory from the model's metadata
+  (config plus safetensors header or Hub parameter counts, never
+  weights), each component with its arithmetic, the assumptions
+  listed, and an unknown input reported as unknown rather than
+  guessed. Pure: no heavy import, no network, no device.
 
 ## Boundaries
 
 - **Owns:** ``sft.py``, ``preference.py``, ``seq_cls.py``,
   ``classifier_loss.py``, ``classifier_heads.py``, ``peft.py``,
   ``chat_template.py``, ``packing.py``, ``methods.py``,
-  ``dataset_format.py``.
+  ``dataset_format.py``, ``memory.py``.
 - **Imports from inside ``forge``:** :mod:`strata_forge.llm.messages`
   for the conversation shapes consumed by
   :mod:`strata_forge.training.chat_template`, and
@@ -80,6 +87,10 @@ The module's ``__init__.py`` re-exports:
 - Result types: :class:`SFTRunResult`,
   :class:`PreferenceRunResult`.
 - Type alias: :data:`AnyPreferenceConfig`.
+- Memory estimate: :func:`model_shape`, :class:`ModelShape`, :class:`LinearLayer`,
+  :class:`TrainingSetup`, :func:`estimate_training_memory`,
+  :func:`estimate_inference_memory`, :class:`MemoryEstimate`,
+  :class:`MemoryComponent`, :class:`MemoryFit`.
 - Helpers: :func:`apply_chat_template`,
   :func:`conversation_to_dicts`, :func:`conversation_to_text`,
   :func:`pack_sequences`, :class:`PackedSequence`.
@@ -177,6 +188,15 @@ the ``train`` CLI) calls :func:`require_bitsandbytes` first.
   out of scope here.
 
 ## When to update this file
+
+- Changing what a method loads, keeps or puts through the model per
+  batch row (a second model, a new dtype, a new sequence layout):
+  ``memory.py``'s tables (``_SEQUENCES_PER_ROW``,
+  ``_REFERENCE_METHODS``, the per-method logits bytes) follow in the
+  same change, and a new method needs a row there or its activations
+  read as unknown. Upgrading TRL, transformers or peft past their
+  locked minors means re-reading how they keep logits, cast adapter
+  inputs and resolve ``bf16`` against ``memory.py``'s model.
 
 - Adding a new preference method. This means a ``methods.py``
   entry too — a method the registry does not list cannot be

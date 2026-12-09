@@ -8,6 +8,95 @@ to `dev`; cutting a release renames that heading to the version and its date (se
 
 ## [Unreleased]
 
+### Added
+
+- `strata_forge.training.memory`: a run's peak GPU memory estimated from the model's metadata
+  (`config.json` plus the safetensors header or the Hub's per-dtype parameter counts; never the
+  weights). `model_shape` reduces the metadata, bounded against untrusted values (at most 4,096
+  blocks, dimensions up to 2^20, sizes and totals up to 2^53, 4,096 kinds of linear layer; past a
+  bound is unknown), with an absent `tie_word_embeddings` read as the model type's own default;
+  `estimate_training_memory` breaks a training run into weights, reference weights, adapter,
+  gradients, optimizer states, activations (including the LoRA adapter path and its dropout),
+  logits (per method, as the locked TRL computes the loss) and runtime for the method, adapter
+  (none / LoRA / QLoRA, rank, dropout, targets), precision as TRL resolves it, batch size, maximum
+  length and activation checkpointing; `estimate_inference_memory` is the weights alone under the
+  engine's stated dtype policy (`vllm_auto` serves a float32 checkpoint at 16 bits). Each
+  component carries its arithmetic, each estimate its assumptions, and an input it cannot know (a
+  missing or out-of-bound config value, a quantized checkpoint, an architecture outside the SDPA
+  allow-list, mixture-of-experts blocks, an unmodelled optimizer or loss, an untruncated
+  `max_length`) is reported as unknown rather than guessed. `MemoryEstimate.fit` holds it against
+  one device: `weights_exceed_gpu`, `may_not_fit`, `fits` or `unknown`.
+- `LoraSpec.target_modules` holds at most 64 names of at most 256 characters; a run spec naming
+  more is refused.
+- `strata_forge.pipelines.finetune_runner.estimate_spec_memory(spec, shape)`: the same estimate for
+  a fine-tuning spec, its settings read from the method config the runner builds from it.
+- A hub push runner, `strata_forge.pipelines.hub_push_runner`: pushes a folder already on the
+  machine to an existing Hugging Face repo as one commit (`HubPushSpec`: the folder, the
+  destination, whether it must be private, the commit message, an optional parent commit and up to
+  256 checked files of at most 10 GB together, with their sizes and modification times). The
+  folder is checked again before anything is sent (a drifted file, a symlink that leaves the
+  folder, a hard link or a non-regular file is refused, as are `/`, home and system folders and
+  credential-shaped paths; every re-check holds each file to its inode change time too);
+  pickle-capable files are refused by name and by content, a model push carries safetensors
+  weights only and every safetensors header must parse. Files are staged one at a time with
+  per-file progress; a path the repo's `.gitignore` excludes is refused, and a small file is
+  committed from the bytes that were hashed. The head is read before the one commit, and every
+  file is verified at the commit before the outcome (`committed`, `already_present`, decided
+  before any request, or `committed_unverified`, which fails the run) is recorded in
+  `receipt.json`, which says `commit_requested` while the request is in flight and
+  `committed_unchecked` once the commit exists. A stop or failure before the request commits
+  nothing; re-running the spec resumes and verifies an earlier attempt. `HFHubClient` gains
+  `stage_file` (returning `StagedFile`), `commit_staged`, `head_commit` and `paths_info`
+  (`RemoteFile`); `PICKLE_WEIGHT_PATTERNS` moves to `pipelines._common` (still exported by
+  `plugin_runner`). The clean-install matrix gains `storage` and the smoke script
+  `check_hub_push`.
+- `strata_forge.pipelines.generate_eval_runner`: one evaluation run that generates the outputs it
+  scores. `GenerateEvalSpec` pins the gold split and a private output repo and carries the
+  scorer's settings without their systems (`evaluation.settings`, every `EvalSettings` field but
+  `predictions` / `compare_to`; or `grading.settings`, every `GradeSettings` field but
+  `outputs`) beside `systems`, the candidate first, each either `generate` (a pinned model, its
+  `{name}` template or prompt builds and its `Hyperparams`: a scoring engine for gold labels,
+  `vllm_chat` for a graded run) or a pinned file (`predictions` / `outputs`). The generated
+  systems run one at a time through the batch-inference runner over every row of the pinned split;
+  their results and manifests are pushed in one commit to `outputs/<system>/`, and the evaluation
+  runner or the grader then scores them at that commit, unchanged, pushing its report in a second
+  commit. Spec validation builds each generation's `RunSpec` and the completed `EvalSettings` /
+  `GradeSettings` with those models themselves. Progress is one stream tagged with
+  `pipeline_pass` (1 generate, 2 score), one `start` counted over every generated system, and the
+  scorer's `end` unchanged. Each generation's receipt and failed-row record are cleared and its
+  model server's logs set aside whether it succeeds or fails, so the judge records its own served
+  dtype. After a model server exits and before the next model loads, the run waits for its own
+  GPUs' memory (by `CUDA_VISIBLE_DEVICES`) to return to the level measured just before that server
+  loaded, and warns and goes on when it does not. A
+  generated gold-label system's labels and logit columns are checked against the declared labels
+  at spec load. `models_in_order` lists each model the run loads (role, commit, engine, dtype,
+  tensor-parallel size), one at a time, for a memory estimate. The existing runners, their specs
+  and their reports are unchanged.
+- `strata_forge.pipelines.dataset_save_runner`: a dataset save runs one read-only SQL statement
+  over pinned Parquet (each source a Hub dataset repo at a full commit, one split and its files,
+  read as one named view) with DuckDB on the user's machine, and pushes the result as one split of
+  a private dataset repo in ONE commit on a known parent: `data/<split>-NNNNN-of-NNNNN.parquet`
+  (replacing only that split's previous shards), `saves/<split>/query.sql`,
+  `saves/<split>/manifest.json` (kind `dataset_save`) and the card with the split's `data_files`
+  merged into the card's default config; every other split carries over. The output repo may be a
+  source (a new version of a dataset, its head still the pinned commit); an existing split is
+  replaced only when the save read it. Every source file must belong to its declared split at its
+  commit (the card's `data_files`, matched without backtracking, else Hub shard naming at the full
+  path). The engine
+  runs with external access off, only the downloaded files and the output directory allowed, a
+  bounded spill directory and its configuration locked. Held-out sources need a held-out output
+  split; an empty result, one past `row_cap` or past `max_output_bytes` (checked while written) is
+  refused and creates no repo. The receipt records the commit, rows, bytes, files and columns;
+  engine errors are reported by class and a fixed explanation only.
+- `strata_forge.datasets.readonly_sql.validate_read_only_sql`: the web app's read-only SQL
+  validator, ported rule for rule (one `SELECT` / `WITH` / `SUMMARIZE` over named relations only),
+  which also refuses `error()` and `PIVOT` / `UNPIVOT`.
+- `HFHubClient.repo_head` (visibility and head commit, `None` for a missing repo, where
+  `head_commit` raises) and `HFHubClient.commit_staged(deletions=)` (paths removed in the same
+  commit as the staged files).
+- The `[query]` extra (`duckdb>=1.2,<2`), included in `[all]`, and the `query,storage` leg of the
+  clean-install matrix with a smoke check of the locked engine.
+
 ## [0.9.0] - 2026-11-19
 
 ### Added

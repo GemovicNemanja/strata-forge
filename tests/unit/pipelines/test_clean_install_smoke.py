@@ -131,6 +131,18 @@ class TestEvaluation:
             assert check not in [name for name, _ in smoke.plan(smoke.selected_extras(extras))]
 
 
+class TestDatasetSave:
+    def test_check_runs_offline(self) -> None:
+        smoke.check_dataset_save()
+
+    def test_only_a_machine_with_the_query_extra_runs_it(self) -> None:
+        check = "a dataset save runs its query on a locked engine"
+        for extras in ("query,storage", "all"):
+            assert check in [name for name, _ in smoke.plan(smoke.selected_extras(extras))]
+        for extras in ("storage,hf", "scoring,storage,hf", "serving,storage,hf"):
+            assert check not in [name for name, _ in smoke.plan(smoke.selected_extras(extras))]
+
+
 class TestRunConfig:
     def test_restores_the_previous_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("STRATA_RUN_CONFIG", "before")
@@ -169,6 +181,15 @@ class TestPlan:
         assert "vllm accepts the serving command line" in names
         assert "classification point metrics and temperature" in names
         assert any(name.startswith("finetune ") for name in names)
+
+    def test_hub_push_leg_checks_the_push_and_nothing_heavy(self) -> None:
+        names = self._names("storage")
+        assert "a folder push stages and commits as the hub library takes it" in names
+        assert not any(name.startswith("finetune ") or "vllm" in name for name in names)
+        assert "a dataset recipe writes and reads back its Parquet" not in names
+
+    def test_hub_push_check_runs_against_the_installed_library(self) -> None:
+        smoke.check_hub_push()
 
     def test_scoring_leg_checks_only_the_numerical_surface(self) -> None:
         names = self._names("scoring")

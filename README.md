@@ -23,11 +23,12 @@ pip install "strata-forge[compute]"    # SkyPilot + SSH remote execution
 pip install "strata-forge[serving]"    # vLLM, plus torch + transformers for the scoring engines
 pip install "strata-forge[finetuning]" # torch, transformers, trl, peft, bitsandbytes
 pip install "strata-forge[scoring]"    # NumPy for temperature application
+pip install "strata-forge[query]"      # DuckDB for read-only SQL dataset saves
 pip install "strata-forge[all]"        # everything
 ```
 
 Full set: `redis`, `multimodal`, `inspect`, `langfuse`, `hf`, `evals`, `rag`, `compute`, `serving`,
-`bedrock`, `storage`, `finetuning`, `scoring`, `all`.
+`bedrock`, `storage`, `finetuning`, `scoring`, `query`, `all`.
 
 ## Quickstart
 

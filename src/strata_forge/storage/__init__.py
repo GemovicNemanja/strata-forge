@@ -11,6 +11,8 @@ The public surface is:
   ``huggingface_hub.HfApi`` for whole-repo push/pull and
   single-file operations.
 - :data:`RepoType` — ``"model"`` / ``"dataset"`` / ``"space"``.
+- :class:`StagedFile` / :class:`RemoteFile` — a file staged for a
+  one-commit push, and a file in a repo at a revision.
 
 The fsspec module, cloud-specific backends, and
 ``huggingface_hub`` ride behind the ``[storage]`` extra and are
@@ -19,11 +21,13 @@ without them.
 """
 
 from strata_forge.storage.gateway import FileInfo, StorageGateway
-from strata_forge.storage.hf_hub import HFHubClient, RepoType
+from strata_forge.storage.hf_hub import HFHubClient, RemoteFile, RepoType, StagedFile
 
 __all__ = [
     "FileInfo",
     "HFHubClient",
+    "RemoteFile",
     "RepoType",
+    "StagedFile",
     "StorageGateway",
 ]

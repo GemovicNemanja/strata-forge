@@ -30,6 +30,8 @@ It constructs, offline, everything a run constructs before it loads weights:
   parquet as its predictions and the trainer's ``calibration.json`` as its ``calibration_ref``;
 - the benchmark's timed forward pass and measurement loop on that classifier, its summary and its
   timings parquet;
+- a dataset save's locked-down DuckDB: one view over a local Parquet file, a read outside the
+  allowed paths refused by the engine, and the query written as Hub-named shards and read back;
 - every top-level module import and the CLI's ``--help``.
 
 Usage::
@@ -58,6 +60,7 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
@@ -91,6 +94,7 @@ _REPORTED = (
     "datasets",
     "huggingface_hub",
     "vllm",
+    "duckdb",
 )
 
 #: Placeholder repo ids. They only have to pass ``validate_repo_id``; nothing is fetched.
@@ -933,6 +937,52 @@ def check_eval_spec() -> None:
             raise SmokeError(msg)
 
 
+def check_generate_eval_spec() -> None:
+    """A generate-then-score spec: the batch runner's spec for the generated system and the
+    evaluation runner's spec over the file it will push, both built by the runners' own models."""
+    from strata_forge.pipelines import eval_runner, generate_eval_runner
+
+    evaluation = eval_spec()["evaluation"]
+    settings = {k: v for k, v in evaluation.items() if k not in ("predictions", "compare_to")}
+    generated = {
+        "name": "candidate",
+        "model_id": _MODEL,
+        "model_revision": _SHA,
+        "template": "{premise}",
+        "column_mapping": {"premise": "col_premise", "hypothesis": "col_hypothesis"},
+        "hyperparams": {
+            "engine": "hf_classify",
+            "pair_template": "{hypothesis}",
+            "label_alias": {"0": "yes", "1": "no"},
+            "dtype": "float32",
+        },
+    }
+    spec_body = {
+        "dataset_id": _DATASET,
+        "dataset_commit_sha": _SHA,
+        "split": "test",
+        "evaluation": {
+            "settings": settings,
+            "systems": [{"generate": generated}, {"predictions": evaluation["compare_to"][0]}],
+        },
+        "output_repo_id": _OUTPUT,
+        "run_id": "smoke",
+    }
+    with run_config(spec_body):
+        spec = generate_eval_runner.load_spec()
+    (generation,) = spec.generations
+    run_spec = spec.generation_spec(generation)
+    if run_spec.hyperparams.id_column != "item_id" or run_spec.output_repo_id is not None:
+        msg = f"the generation spec reads {run_spec.hyperparams!r} -> {run_spec.output_repo_id!r}"
+        raise SmokeError(msg)
+    scoring = spec.scoring_spec("3" * 40)
+    if not isinstance(scoring, eval_runner.EvalSpec):
+        raise SmokeError("a gold-label run did not build an evaluation spec")
+    if scoring.evaluation.predictions.path != "outputs/candidate/results.parquet":
+        msg = f"the generated file is read from {scoring.evaluation.predictions.path!r}"
+        raise SmokeError(msg)
+
+
 #: The commits the integration check pins its synthetic gold split and scoring output to.
 _SCORING_SHA = "1" * 40
 _GOLD_SHA = "2" * 40
@@ -1689,6 +1739,130 @@ def check_recipe() -> None:
             raise SmokeError(msg)
 
 
+def check_hub_push() -> None:
+    """The installed Hub library stages and commits as the push runner relies on.
+
+    The runner tests fake ``huggingface_hub`` (``tests/unit/storage/fake_hub.py``); this holds
+    the real library to what that fake models: a ``CommitOperationAdd`` hashes its file when it is
+    made and carries the private state the Hub sets on it (``_upload_mode``, ``_should_ignore``,
+    ``_remote_oid``) and ``b64content``, which a regular file's commit reads; the four calls the
+    client makes take the keywords it passes; and the client's git object id is the library's.
+    """
+    from huggingface_hub import CommitOperationAdd, HfApi
+    from huggingface_hub.utils.sha import git_hash
+
+    from strata_forge.pipelines import hub_push_runner
+    from strata_forge.storage.hf_hub import git_blob_oid
+
+    header = b'{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}'
+    content = len(header).to_bytes(8, "little") + header + b"\x00" * 4
+    with tempfile.TemporaryDirectory() as tmp:
+        weights = Path(tmp) / "model.safetensors"
+        weights.write_bytes(content)
+        info = weights.stat()
+        spec = hub_push_runner.HubPushSpec.model_validate(
+            {
+                "folder": tmp,
+                "repo_id": "me/smoke",
+                "repo_type": "model",
+                "expected": [
+                    {
+                        "path": "model.safetensors",
+                        "size": len(content),
+                        "mtime_ns": info.st_mtime_ns,
+                    }
+                ],
+                "commit_message": "smoke",
+            }
+        )
+        (local,) = hub_push_runner._check_folder(spec)  # pyright: ignore[reportPrivateUsage]
+        addition: Any = CommitOperationAdd(path_in_repo=local.path, path_or_fileobj=local.real)
+        if bytes(addition.upload_info.sha256).hex() != hashlib.sha256(content).hexdigest():
+            msg = "a staged file hashed differently from its content"
+            raise SmokeError(msg)
+        for attribute in ("_upload_mode", "_should_ignore", "_remote_oid", "b64content"):
+            if not hasattr(addition, attribute):
+                msg = f"CommitOperationAdd has no {attribute}"
+                raise SmokeError(msg)
+    if git_blob_oid(content) != git_hash(content):
+        msg = "the client's git object id differs from the library's"
+        raise SmokeError(msg)
+    calls = {
+        "preupload_lfs_files": {"repo_id", "additions", "repo_type"},
+        "create_commit": {"repo_id", "repo_type", "operations", "commit_message", "parent_commit"},
+        "repo_info": {"repo_id", "repo_type"},
+        "get_paths_info": {"repo_id", "paths", "repo_type", "revision"},
+    }
+    for name, keywords in calls.items():
+        missing = keywords - set(inspect.signature(getattr(HfApi, name)).parameters)
+        if missing:
+            msg = f"HfApi.{name} takes no {sorted(missing)}"
+            raise SmokeError(msg)
+
+
+def check_dataset_save() -> None:
+    """The dataset save runner's engine, as the runner opens it, over a local Parquet file.
+
+    Covers what a fresh ``duckdb`` must still do for a save to be both possible and safe: accept
+    the startup config, honour ``allowed_paths`` / ``allowed_directories`` once external access is
+    off, refuse a read outside them, refuse a setting change once locked, read the statement as one
+    SELECT, and write the result as shards the runner renames to the Hub's layout.
+    """
+    import duckdb
+
+    from strata_forge.pipelines import dataset_save_runner as ds
+
+    sha = "0" * 40
+    spec = ds.DatasetSaveSpec.model_validate(
+        {
+            "sources": [
+                {
+                    "name": "rows",
+                    "hf_repo_id": _DATASET,
+                    "revision": sha,
+                    "split": "train",
+                    "files": ["data/train-00000-of-00001.parquet"],
+                }
+            ],
+            "sql": "SELECT n, n * 2 AS twice FROM rows WHERE n % 2 = 0",
+            "output_repo_id": _OUTPUT,
+        }
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source = root / "rows.parquet"
+        duckdb.sql(f"COPY (SELECT range AS n FROM range(10)) TO '{source}' (FORMAT parquet)")  # noqa: S608 -- a temp path this check made
+        (root / "outside.csv").write_text("a\n1\n")
+        outdir = root / "out"
+        outdir.mkdir()
+        scratch = root / "scratch"
+        scratch.mkdir()
+        con: Any = ds._connect(spec, scratch)  # pyright: ignore[reportPrivateUsage]
+        try:
+            ds._lock_down(con, {"rows": [source]}, outdir)  # pyright: ignore[reportPrivateUsage]
+            for refused in (
+                f"SELECT * FROM read_csv('{root}/outside.csv')",  # noqa: S608 -- must be refused
+                "SET enable_external_access = true",
+            ):
+                try:
+                    con.execute(refused)
+                except duckdb.Error:
+                    pass
+                else:
+                    msg = f"the locked engine ran {refused!r}"
+                    raise SmokeError(msg)
+            result = ds._run_query(con, spec, outdir / "data")  # pyright: ignore[reportPrivateUsage]
+        finally:
+            con.close()
+        names = [p.name for p in result["files"]]
+        if result["rows"] != 5 or names != ["train-00000-of-00001.parquet"]:
+            msg = f"the save wrote {result['rows']} rows as {names}"
+            raise SmokeError(msg)
+        if [c["name"] for c in result["columns"]] != ["n", "twice"]:
+            msg = f"the save's columns read back as {result['columns']}"
+            raise SmokeError(msg)
+
+
 def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
     checks: list[tuple[str, Callable[[], None]]] = [
         ("installed distribution", check_install),
@@ -1705,8 +1879,14 @@ def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
                 check_finetune_case(method, fmt, adapter)
 
             checks.append((f"finetune {method} / {fmt} / {adapter}", case))
+    if "storage" in extras:
+        checks.append(
+            ("a folder push stages and commits as the hub library takes it", check_hub_push)
+        )
     if {"storage", "hf"} <= extras:
         checks.append(("a dataset recipe writes and reads back its Parquet", check_recipe))
+    if {"query", "storage"} <= extras:
+        checks.append(("a dataset save runs its query on a locked engine", check_dataset_save))
     if {"scoring", "storage", "hf"} <= extras:
         checks.append(("evaluation spec, predictions, bootstrap and items", check_eval_spec))
     if {"serving", "scoring", "storage", "hf"} <= extras:
@@ -1714,6 +1894,12 @@ def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
             (
                 "evaluation reads an hf_classify scoring output as written",
                 check_eval_consumes_scoring_output,
+            )
+        )
+        checks.append(
+            (
+                "generate-then-score spec builds the runners' own specs",
+                check_generate_eval_spec,
             )
         )
     if {"finetuning", "serving", "scoring", "storage", "hf"} <= extras:
