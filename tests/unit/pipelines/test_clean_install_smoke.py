@@ -216,6 +216,8 @@ def _no_which(name: str) -> None:
 class TestGlibcFloor:
     def test_a_leg_is_held_to_its_strictest_containing_stack(self) -> None:
         assert smoke.glibc_floor_for({"serving", "storage", "hf"}, "aarch64") == (2, 34)
+        assert smoke.glibc_floor_for({"serving", "storage", "hf"}, "x86_64") == (2, 31)
+        assert smoke.glibc_floor_for({"storage"}, "x86_64") == (2, 28)
         # `storage` sits inside every stack, so the strictest (lowest) floor applies.
         assert smoke.glibc_floor_for({"storage"}, "aarch64") == (2, 28)
         assert smoke.glibc_floor_for({"serving", "finetuning"}, "x86_64") is None

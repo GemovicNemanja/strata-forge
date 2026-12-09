@@ -21,7 +21,10 @@ Where each value comes from:
   published.
 - **glibc.** For each stack and architecture, the highest of the lowest ``manylinux_2_X`` tag
   each locked wheel in that stack's dependency closure offers for CPython 3.14 (a free-threaded
-  ``cp314t`` wheel, or an ``abi3`` one built for a newer Python, does not count). These are floors
+  ``cp314t`` wheel, or an ``abi3`` one built for a newer Python, does not count). Serving needs
+  2.31 on ``x86_64`` because llguidance, which vLLM requires, ships only ``manylinux_2_31`` for
+  CPython 3.14 there, and 2.34 on ``aarch64`` because tilelang, z3-solver and pynvvideocodec do
+  likewise. These are floors
   of the LOCKED, tested wheels. A run installs without the lockfile, so the nightly clean install
   also resolves each stack's extras afresh, binary wheels only, for each published floor on both
   architectures.
@@ -232,7 +235,7 @@ RUNNER_REQUIREMENTS: Final = RunnerRequirements(
             extras=("serving", "scoring", "storage", "hf"),
             cuda=True,
             glibc=(
-                GlibcFloor(architecture="x86_64", minimum=(2, 28)),
+                GlibcFloor(architecture="x86_64", minimum=(2, 31)),
                 GlibcFloor(architecture="aarch64", minimum=(2, 34)),
             ),
             tested_against=(("torch", "2.13.0"), ("vllm", "0.27.1")),

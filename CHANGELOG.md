@@ -14,7 +14,8 @@ to `dev`; cutting a release renames that heading to the version and its date (se
   one frozen, versioned `RunnerRequirements` (`RUNNER_REQUIREMENTS`, shape version
   `RUNNER_REQUIREMENTS_VERSION`). Python 3.14 with pip (from `requires-python`; the host need not
   provide it), Linux on `x86_64` / `aarch64`, per-stack glibc floors from the locked wheels
-  (serving 2.28 / 2.34 on `aarch64`; finetuning and CPU 2.28), the locked torch's CUDA 13 runtime
+  (serving 2.31 on `x86_64`, because llguidance ships only `manylinux_2_31` for CPython 3.14, and
+  2.34 on `aarch64`; finetuning and CPU 2.28), the locked torch's CUDA 13 runtime
   and NVIDIA's driver floor for it (580, `CUDA_DRIVER_FLOOR`), and the binaries the engine runs,
   each with its scope (`ssh_backend`, exactly `backends.ssh.REMOTE_COMMANDS`; `runners`;
   `plugin_runs`). GPU compute capability and free disk are published as unknown with their
