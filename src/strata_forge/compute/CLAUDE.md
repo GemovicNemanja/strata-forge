@@ -29,7 +29,7 @@ for the task-as-data + Protocol design rationale.
 ## Boundaries
 
 - **Owns:** ``task.py``, ``job.py``, ``backends/`` (local +
-  ssh + skypilot), ``batch.py``, ``serving.py``, helper YAML /
+  ssh + skypilot), ``batch.py``, ``serving.py``, ``requirements.py``, helper YAML /
   lifecycle utilities.
 - **Imports from inside ``forge``:** :mod:`strata_forge.core` (errors,
   ids), :mod:`strata_forge.config` (settings — backends pick up host /
@@ -62,6 +62,12 @@ The module's ``__init__.py`` re-exports:
   :class:`SSHBackend`, :class:`SkyPilotBackend`.
 - Batch inference: :class:`BatchInferenceRunner`,
   :class:`BatchInferenceResult`.
+- Runner requirements: :func:`runner_requirements`,
+  :data:`RUNNER_REQUIREMENTS`, :data:`RUNNER_REQUIREMENTS_VERSION`,
+  :class:`RunnerRequirements` (``requirements.py``: what a machine
+  needs to run the remote runners, every value derived from
+  ``requires-python``, ``uv.lock`` or the source, an underivable floor
+  ``None`` with its reason).
 - Serving helpers: :func:`build_vllm_task`,
   :func:`build_tgi_task`, :func:`build_sglang_task`,
   :func:`serving_endpoint`, :func:`wait_for_endpoint`,
@@ -152,6 +158,11 @@ or :class:`ValueError` for input validation.
   readable by every user on the host in ``/proc/<pid>/cmdline``
   while it runs; file contents go over the channel's stdin
   (``_run_remote(..., stdin=...)``), never a heredoc.
+- **Name the shell in every remote command.** sshd hands a command to
+  the account's login shell, which may be fish or tcsh; wrap a script
+  in ``_bash`` (``bash -c`` with one ``shlex``-quoted argument) or
+  POSIX ``sh -c``. A test sends a whole job lifecycle and refuses any
+  other command shape.
 - **Never block the event loop in async methods.** Subprocess
   spawning goes through ``asyncio.create_subprocess_exec``;
   ``asyncssh`` is async-native; SkyPilot's sync calls (when
@@ -163,3 +174,15 @@ or :class:`ValueError` for input validation.
 - Adding a new optional dep to ``[compute]``.
 - Changing the lifecycle state machine.
 - Adding a new top-level public class/function to ``__init__.py``.
+- A dependency change that moves a runner requirement, a new
+  ``shutil.which`` or ``sudo -n`` program, or a new program in the SSH
+  backend's remote scripts: update ``requirements.py`` (and, for the
+  SSH scripts, ``backends/ssh.py``'s ``REMOTE_COMMANDS``) in the same
+  change. ``tests/unit/compute/test_requirements.py`` enforces exactly
+  those: the lockfile-derived values, those two lookups in the source,
+  and the remote scripts' programs (string literals with shell syntax,
+  and literals passed to ``_run_remote`` / ``_run_remote_bounded`` /
+  ``_bash`` directly or through a name assigned in the same function)
+  against ``REMOTE_COMMANDS`` against the published ``ssh_backend``
+  tools. A command assembled any other way, or a binary run any other way, is
+  not caught, so add it by hand.

@@ -10,6 +10,19 @@ to `dev`; cutting a release renames that heading to the version and its date (se
 
 ### Added
 
+- `strata_forge.compute.runner_requirements()`: what a machine needs to run the remote runners, as
+  one frozen, versioned `RunnerRequirements` (`RUNNER_REQUIREMENTS`, shape version
+  `RUNNER_REQUIREMENTS_VERSION`). Python 3.14 with pip (from `requires-python`; the host need not
+  provide it), Linux on `x86_64` / `aarch64`, per-stack glibc floors from the locked wheels
+  (serving 2.31 on `x86_64`, because llguidance ships only `manylinux_2_31` for CPython 3.14, and
+  2.34 on `aarch64`; finetuning and CPU 2.28), the locked torch's CUDA 13 runtime
+  and NVIDIA's driver floor for it (580, `CUDA_DRIVER_FLOOR`), and the binaries the engine runs,
+  each with its scope (`ssh_backend`, exactly `backends.ssh.REMOTE_COMMANDS`; `runners`;
+  `plugin_runs`). GPU compute capability and free disk are published as unknown with their
+  reasons. A unit test re-derives every value from `pyproject.toml`, `uv.lock` and the source, and
+  the clean install checks that a fresh torch is still the published CUDA major and that each leg's
+  extras resolve afresh with binary wheels only on every published glibc floor, pinning the same
+  versions as an installer's resolve (`--resolve-on-floor`, both architectures).
 - `strata_forge.training.memory`: a run's peak GPU memory estimated from the model's metadata
   (`config.json` plus the safetensors header or the Hub's per-dtype parameter counts; never the
   weights). `model_shape` reduces the metadata, bounded against untrusted values (at most 4,096
@@ -96,6 +109,13 @@ to `dev`; cutting a release renames that heading to the version and its date (se
   commit as the staged files).
 - The `[query]` extra (`duckdb>=1.2,<2`), included in `[all]`, and the `query,storage` leg of the
   clean-install matrix with a smoke check of the locked engine.
+
+### Changed
+
+- `SSHBackend` runs its status, log, `read_file`, console and cancel commands under `bash -c`, as
+  it already ran launch and workdir setup: sshd hands each command to the account's login shell,
+  and a fish or tcsh login shell rejected their POSIX syntax, leaving a job unobservable and
+  uncancellable there. bash was already required.
 
 ## [0.9.0] - 2026-11-19
 

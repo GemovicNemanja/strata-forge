@@ -160,3 +160,18 @@ jobs:
         env:
           EXTRAS: ${{ matrix.extras }}
         run: '"$RUNNER_TEMP/smoke-venv/bin/python" scripts/smoke_clean_install.py "$EXTRAS"'
+
+      # The published glibc floors come from the lockfile; this asks each one directly. Reading the
+      # installed wheels' tags would not: an installer picks the most specific wheel THIS host
+      # supports, so that measures the runner, not the oldest glibc a run's machine may have. It
+      # resolves for x86_64 and aarch64 alike, with no lockfile and no override (the drill's pins
+      # test the install, not the floor), once as an installer would and once with binary wheels
+      # only, and fails when the two pin different versions (a binary-only backtrack hides an
+      # sdist an installer would compile). It installs nothing.
+      - name: Resolve the extras with binary wheels on the published glibc floors
+        if: ${{ !cancelled() }}
+        env:
+          EXTRAS: ${{ matrix.extras }}
+        run: >-
+          "$RUNNER_TEMP/smoke-venv/bin/python" scripts/smoke_clean_install.py
+          --resolve-on-floor "$EXTRAS" "$INDEX_URL"

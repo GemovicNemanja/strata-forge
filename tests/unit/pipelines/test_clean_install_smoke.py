@@ -10,11 +10,12 @@ quietly select nothing to check.
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
@@ -26,6 +27,9 @@ from strata_forge.training.dataset_format import (
     validate_mapping,
 )
 from strata_forge.training.methods import enabled_methods
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "smoke_clean_install.py"
 
@@ -188,6 +192,13 @@ class TestPlan:
         assert not any(name.startswith("finetune ") or "vllm" in name for name in names)
         assert "a dataset recipe writes and reads back its Parquet" not in names
 
+    def test_only_a_cuda_stack_checks_the_published_cuda_major(self) -> None:
+        check = "torch is the published CUDA major"
+        for extras in ("serving,storage,hf", "finetuning,storage", "all"):
+            assert check in self._names(extras)
+        for extras in ("scoring,storage,hf", "storage", "query,storage", "storage,hf"):
+            assert check not in self._names(extras)
+
     def test_hub_push_check_runs_against_the_installed_library(self) -> None:
         smoke.check_hub_push()
 
@@ -195,6 +206,150 @@ class TestPlan:
         names = self._names("scoring")
         assert "classification point metrics and temperature" in names
         assert not any(name.startswith("finetune ") or "vllm" in name for name in names)
+
+
+def _which(name: str) -> str:
+    return f"/bin/{name}"
+
+
+def _no_which(name: str) -> None:
+    del name
+
+
+class TestGlibcFloor:
+    def test_a_leg_is_held_to_its_strictest_containing_stack(self) -> None:
+        assert smoke.glibc_floor_for({"serving", "storage", "hf"}, "aarch64") == (2, 34)
+        assert smoke.glibc_floor_for({"serving", "storage", "hf"}, "x86_64") == (2, 31)
+        assert smoke.glibc_floor_for({"storage"}, "x86_64") == (2, 28)
+        # `storage` sits inside every stack, so the strictest (lowest) floor applies.
+        assert smoke.glibc_floor_for({"storage"}, "aarch64") == (2, 28)
+        assert smoke.glibc_floor_for({"serving", "finetuning"}, "x86_64") is None
+        assert smoke.glibc_floor_for({"storage"}, "riscv64") is None
+
+    def test_every_architecture_with_a_floor_is_resolved(self) -> None:
+        platforms = smoke.floor_platforms({"serving", "storage", "hf"})
+        assert [p.split("-")[0] for p in platforms] == ["x86_64", "aarch64"]
+        assert "aarch64-manylinux_2_34" in platforms
+        assert smoke.floor_platforms(smoke.selected_extras("all")) == []
+
+    def test_the_binary_resolve_is_fresh_binary_only_and_for_the_floor(self) -> None:
+        command = smoke.floor_resolve_command(
+            "uv",
+            {"storage", "hf"},
+            "x86_64-manylinux_2_28",
+            pyproject=Path("/repo/pyproject.toml"),
+            index="https://pypi.org/simple",
+        )
+        assert command[:4] == ["uv", "pip", "compile", "/repo/pyproject.toml"]
+        pairs = dict(itertools.pairwise(command))
+        assert pairs["--python-platform"] == "x86_64-manylinux_2_28"
+        assert pairs["--python-version"] == "3.14"
+        assert pairs["--only-binary"] == ":all:"
+        assert pairs["--default-index"] == "https://pypi.org/simple"
+        assert "--no-config" in command
+        assert [command[i + 1] for i, a in enumerate(command) if a == "--extra"] == [
+            "hf",
+            "storage",
+        ]
+        # No lockfile and no constraints: what a run's machine resolves.
+        assert not any(
+            a.startswith(("--constraint", "-c", "--locked", "--frozen")) for a in command
+        )
+
+    def test_the_installer_resolve_admits_sdists(self) -> None:
+        command = smoke.floor_resolve_command(
+            "uv",
+            {"storage"},
+            "x86_64-manylinux_2_28",
+            pyproject=Path("/repo/pyproject.toml"),
+            index="https://pypi.org/simple",
+            binary_only=False,
+        )
+        assert "--only-binary" not in command
+        assert dict(itertools.pairwise(command))["--python-platform"] == "x86_64-manylinux_2_28"
+
+    def test_pins_are_read_and_compared_by_normalised_name(self) -> None:
+        pins = smoke.resolved_pins("Foo_Bar==1.0\n# comment\nbaz[x]==2.0  # via q\n\n")
+        assert pins == {"foo-bar": "1.0", "baz": "2.0"}
+        assert smoke.pin_differences({"a": "1", "b": "2"}, {"a": "1", "b": "1", "c": "3"}) == [
+            "b 2 -> 1",
+            "c absent -> 3",
+        ]
+
+    @staticmethod
+    def _fake_uv(
+        monkeypatch: pytest.MonkeyPatch, answer: Callable[[list[str]], tuple[int, str]]
+    ) -> list[list[str]]:
+        ran: list[list[str]] = []
+
+        class Done:
+            def __init__(self, returncode: int, stdout: str) -> None:
+                self.returncode = returncode
+                self.stdout = stdout
+
+        def run(argv: list[str], *, check: bool, stdout: int, text: bool) -> Done:
+            ran.append(argv)
+            return Done(*answer(argv))
+
+        monkeypatch.setattr(smoke.shutil, "which", _which)
+        monkeypatch.setattr(smoke.subprocess, "run", run)
+        return ran
+
+    def test_a_failed_resolve_fails_the_step(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        ran = self._fake_uv(
+            monkeypatch,
+            lambda argv: (1, "") if "aarch64-manylinux_2_34" in argv else (0, "vllm==1\n"),
+        )
+        assert smoke.resolve_on_floor("serving,storage,hf") == 1
+        assert len(ran) == 4  # an installer's and a binary-only resolve per floor
+        out = capsys.readouterr().out
+        assert "ok    serving,storage,hf resolves with binary wheels on x86_64-manylinux_" in out
+        assert (
+            "FAIL  serving,storage,hf resolves with binary wheels on aarch64-manylinux_2_34" in out
+        )
+
+    def test_a_binary_only_backtrack_fails_naming_the_package(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """An installer takes the newest version's sdist and compiles it; binary-only quietly
+        settles on an older wheel. The difference is the finding."""
+
+        def answer(argv: list[str]) -> tuple[int, str]:
+            if "--only-binary" in argv:
+                return 0, "pydantic==2.14.4\nnative-ext==1.2.0\n"
+            return 0, "pydantic==2.14.4\nnative-ext==1.3.0\n"
+
+        self._fake_uv(monkeypatch, answer)
+        assert smoke.resolve_on_floor("storage") == 1
+        out = capsys.readouterr().out
+        assert "native-ext 1.3.0 -> 1.2.0" in out
+        assert "pydantic" not in out.split("FAIL", 1)[1].split("\n", 1)[0]
+
+    def test_every_resolve_agreeing_passes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._fake_uv(monkeypatch, lambda argv: (0, "pydantic==2.14.4\n"))
+        assert smoke.resolve_on_floor("storage") == 0
+
+    def test_the_all_leg_is_skipped_not_passed(self, capsys: pytest.CaptureFixture[str]) -> None:
+        assert smoke.resolve_on_floor("all") == 0
+        assert "skip  resolve on the published glibc floor" in capsys.readouterr().out
+
+    def test_no_uv_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(smoke.shutil, "which", _no_which)
+        assert smoke.resolve_on_floor("storage") == 1
+
+    def test_main_dispatches_the_flag(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen: list[tuple[str, ...]] = []
+
+        def resolve(*args: str) -> int:
+            seen.append(args)
+            return 0
+
+        monkeypatch.setattr(smoke, "resolve_on_floor", resolve)
+        assert smoke.main(["--resolve-on-floor", "storage"]) == 0
+        assert seen == [("storage",)]
+        assert smoke.main(["--resolve-on-floor"]) == 2
 
 
 def test_scoring_smoke_uses_analytic_reference_values() -> None:
@@ -289,6 +444,18 @@ class TestRunChecks:
 
     def test_an_empty_plan_is_a_failure(self) -> None:
         assert smoke.run_checks([]) == 1
+
+    def test_a_skipped_check_is_reported_as_skipped_not_passed(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def skip() -> None:
+            raise smoke.SmokeSkipped("not this machine")
+
+        assert smoke.run_checks([("a", lambda: None), ("b", skip)]) == 0
+        out = capsys.readouterr().out
+        assert "skip  b: not this machine" in out
+        assert "ok    b" not in out
+        assert "1 passed, 0 failed, 1 skipped of 2" in out
 
 
 class TestBindingOnly:
