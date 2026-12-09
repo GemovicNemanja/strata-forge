@@ -34,6 +34,8 @@ It constructs, offline, everything a run constructs before it loads weights:
   allowed paths refused by the engine, and the query written as Hub-named shards and read back;
 - on a CUDA stack, that torch is a build of the CUDA major ``runner_requirements()`` publishes
   (the NVIDIA driver floor follows it);
+- that no installed wheel needs a newer glibc than the floor ``runner_requirements()`` publishes
+  for the leg's stack (on this job's x86_64 runner; aarch64 is held by the lockfile test only);
 - every top-level module import and the CLI's ``--help``.
 
 Usage::
@@ -69,6 +71,7 @@ import importlib.util
 import inspect
 import json
 import pkgutil
+import platform
 import re
 import shlex
 import subprocess
@@ -352,6 +355,86 @@ def check_module_imports() -> None:
             failed.append(f"{name}: {type(exc).__name__}: {exc}")
     if failed:
         raise SmokeError("; ".join(failed))
+
+
+_LEGACY_MANYLINUX = {"manylinux2014": (2, 17), "manylinux2010": (2, 12), "manylinux1": (2, 5)}
+
+
+def wheel_glibc(tags: list[str]) -> tuple[int, int] | None:
+    """The glibc a wheel with these ``Tag:`` values needs: the lowest any of its platforms names.
+
+    ``(0, 0)`` for a wheel with no platform (``any``); None for a Linux wheel no manylinux tag
+    covers, which was built on this machine from an sdist.
+    """
+    floors: list[tuple[int, int]] = []
+    for tag in tags:
+        platform_tag = tag.rsplit("-", 1)[-1]
+        if platform_tag == "any":
+            return (0, 0)
+        found = re.fullmatch(r"manylinux_(\d+)_(\d+)_\w+", platform_tag)
+        if found is not None:
+            floors.append((int(found.group(1)), int(found.group(2))))
+        floors += [
+            v for name, v in _LEGACY_MANYLINUX.items() if platform_tag.startswith(name + "_")
+        ]
+    return min(floors) if floors else None
+
+
+def glibc_floor_for(extras: set[str], architecture: str) -> tuple[int, int] | None:
+    """The published floor a machine installing ``extras`` is held to: the strictest of the stacks
+    whose extras contain them (a subset installs no more than its stack). None when no stack
+    contains them (``all`` is no run's install) or the architecture has no published floor."""
+    from strata_forge.compute import runner_requirements
+
+    floors = [
+        floor.minimum
+        for stack in runner_requirements().stacks
+        if extras <= set(stack.extras)
+        for floor in stack.glibc
+        if floor.architecture == architecture
+    ]
+    return min(floors) if floors else None
+
+
+def check_runner_glibc(extras: set[str]) -> None:
+    """No freshly installed wheel needs a newer glibc than the runner requirements publish.
+
+    The published floors come from the lockfile's wheels, but a run's machine installs without it,
+    so a new upstream wheel built for a newer glibc would reach a run unannounced. This job runs
+    on x86_64 only; the aarch64 floors are held by the lockfile test alone.
+    """
+    if not sys.platform.startswith("linux"):
+        return
+    published = glibc_floor_for(extras, platform.machine())
+    if published is None:
+        return
+    over: list[str] = []
+    built_here: list[str] = []
+    for dist in importlib.metadata.distributions():
+        wheel = dist.read_text("WHEEL")
+        if wheel is None:
+            continue
+        tags = [
+            line.split(":", 1)[1].strip() for line in wheel.splitlines() if line.startswith("Tag:")
+        ]
+        need = wheel_glibc(tags)
+        name = f"{dist.metadata['Name']}=={dist.version}"
+        if need is None:
+            built_here.append(name)
+        elif need > published:
+            over.append(f"{name} needs glibc {need[0]}.{need[1]}")
+    if over:
+        msg = (
+            f"installed wheels need a newer glibc than the published {published[0]}.{published[1]}: "
+            f"{', '.join(sorted(over))}; update strata_forge/compute/requirements.py"
+        )
+        raise SmokeError(msg)
+    if built_here:
+        msg = (
+            f"built from source on this machine, which the runner requirements do not cover: "
+            f"{', '.join(sorted(built_here))}"
+        )
+        raise SmokeError(msg)
 
 
 def check_runner_cuda() -> None:
@@ -1899,6 +1982,12 @@ def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
         checks.append(("classification point metrics and temperature", check_scoring))
     if extras & {"serving", "finetuning"}:
         checks.append(("torch is the published CUDA major", check_runner_cuda))
+    if glibc_floor_for(extras, "x86_64") is not None:
+
+        def glibc(extras: set[str] = extras) -> None:
+            check_runner_glibc(extras)
+
+        checks.append(("no installed wheel needs a newer glibc than published", glibc))
     if "finetuning" in extras:
         for method, fmt, adapter in finetune_cases():
 

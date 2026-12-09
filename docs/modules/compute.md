@@ -1853,15 +1853,15 @@ req.disk.free_bytes_minimum   # None: unknown, reason in req.disk.unknown_becaus
 
 | Field | Value | Source |
 |---|---|---|
-| `python.minimum` | 3.14, with pip | `requires-python`; the host need not provide it (a control plane may install a standalone CPython, e.g. with uv) |
+| `python` | 3.14, with pip, `venv` and `ensurepip` | `requires-python`; the runners install with `python -m pip`, a plugin run creates a venv with `python -I -m venv`; the host need not provide it (a control plane may install a standalone CPython, e.g. with uv) |
 | `platform` | Linux, `x86_64` / `aarch64` | the `manylinux` wheel tags of the locked torch and vLLM |
-| `stacks[].glibc` | serving 2.28 (`x86_64`) / 2.34 (`aarch64`); finetuning and cpu 2.28 | the highest of each locked wheel's lowest `manylinux_2_X` over the stack's closure on Linux |
+| `stacks[].glibc` | serving 2.28 (`x86_64`) / 2.34 (`aarch64`); finetuning and cpu 2.28 | floors of the LOCKED, tested wheels: the highest of each locked wheel's lowest `manylinux_2_X` over the stack's closure on Linux |
 | `stacks[].tested_against` | torch 2.13.0, vLLM 0.27.1, bitsandbytes 0.50.2 | `uv.lock` |
 | `gpu.cuda_major` / `cuda_runtime` | 13 / 13.0.96 | torch's `cuda-toolkit` dependency in `uv.lock` |
 | `gpu.driver_minimum` | 580 | NVIDIA CUDA Toolkit release notes, Table 3 (minor version compatibility, CUDA 13.x), held in `CUDA_DRIVER_FLOOR` |
 | `gpu.compute_capability_minimum` | unknown | set by the torch and vLLM build configuration, which no metadata records |
 | `disk.free_bytes_minimum` | unknown | the engine declares and checks no floor; the model cache depends on the model |
-| `tools` | `bash`, `sh`, a POSIX userland (required); `nvidia-smi`, `git`, `bwrap`, `sudo`, `setpriv` (optional) | the SSH backend's scripts and every `shutil.which` in the source |
+| `tools` | `scope="ssh_backend"`, required: exactly `backends.ssh.REMOTE_COMMANDS` (`bash`, `sh` and a POSIX userland); `runners`: `nvidia-smi`; `plugin_runs`: `git`, `bwrap`, `sudo` (passwordless, for `bwrap`, `kill` and `rm`), `setpriv`, `kill` (all optional) | the SSH backend's scripts, every `shutil.which` and every `sudo -n` program in the source |
 
 Three stacks group the runners by what they install: ``serving``
 (``serving,scoring,storage,hf``: batch inference, graded evaluation,
@@ -1872,10 +1872,14 @@ of them.
 
 ``tests/unit/compute/test_requirements.py`` re-derives every value from
 ``pyproject.toml``, ``uv.lock`` and the source, so a re-lock that moves torch to
-another CUDA major, a wheel that needs a newer glibc, or a new
-``shutil.which`` fails until the contract is updated. A run installs the engine
-WITHOUT the lockfile, so the nightly clean install also checks that a fresh
-torch is still a build of ``gpu.cuda_major``.
+another CUDA major, a wheel that needs a newer glibc, a new ``shutil.which`` or
+``sudo -n`` program, or a program the SSH backend's remote scripts start that
+``REMOTE_COMMANDS`` does not list (the scripts are read from the string
+literals, never comments) fails until the contract is updated. A run installs
+the engine WITHOUT the lockfile, so the nightly clean install also checks that
+a fresh torch is still a build of ``gpu.cuda_major`` and that no freshly
+installed wheel needs a newer glibc than the leg's stack publishes. That job
+runs on ``x86_64``; the ``aarch64`` floors are held by the lockfile test only.
 
 ## Backend protocol
 

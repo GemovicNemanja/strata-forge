@@ -169,6 +169,12 @@ or :class:`ValueError` for input validation.
 - Adding a new optional dep to ``[compute]``.
 - Changing the lifecycle state machine.
 - Adding a new top-level public class/function to ``__init__.py``.
-- Shelling out to a new binary, or a dependency change that moves a
-  runner requirement: update ``requirements.py`` in the same change
-  (``tests/unit/compute/test_requirements.py`` fails until you do).
+- A dependency change that moves a runner requirement, a new
+  ``shutil.which`` or ``sudo -n`` program, or a new program in the SSH
+  backend's remote scripts: update ``requirements.py`` (and, for the
+  SSH scripts, ``backends/ssh.py``'s ``REMOTE_COMMANDS``) in the same
+  change. ``tests/unit/compute/test_requirements.py`` enforces exactly
+  those: the lockfile-derived values, those two lookups in the source,
+  and the remote scripts' programs against ``REMOTE_COMMANDS`` against
+  the published ``ssh_backend`` tools. A binary run any other way is
+  not caught, so add it by hand.

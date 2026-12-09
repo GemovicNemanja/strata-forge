@@ -195,6 +195,12 @@ class TestPlan:
         for extras in ("scoring,storage,hf", "storage", "query,storage", "storage,hf"):
             assert check not in self._names(extras)
 
+    def test_every_run_leg_checks_glibc_and_all_does_not(self) -> None:
+        check = "no installed wheel needs a newer glibc than published"
+        for extras in ("serving,storage,hf", "finetuning,storage", "storage", "query,storage"):
+            assert check in self._names(extras)
+        assert check not in self._names("all")
+
     def test_hub_push_check_runs_against_the_installed_library(self) -> None:
         smoke.check_hub_push()
 
@@ -202,6 +208,66 @@ class TestPlan:
         names = self._names("scoring")
         assert "classification point metrics and temperature" in names
         assert not any(name.startswith("finetune ") or "vllm" in name for name in names)
+
+
+class TestGlibc:
+    @pytest.mark.parametrize(
+        ("tags", "need"),
+        [
+            (["py3-none-any"], (0, 0)),
+            (["cp314-cp314-manylinux_2_28_x86_64"], (2, 28)),
+            (["cp314-cp314-manylinux_2_17_x86_64", "cp314-cp314-manylinux2014_x86_64"], (2, 17)),
+            (["cp38-abi3-manylinux_2_34_aarch64"], (2, 34)),
+            (["cp314-cp314-manylinux1_x86_64"], (2, 5)),
+            (["cp314-cp314-linux_x86_64"], None),
+        ],
+    )
+    def test_a_wheel_needs_the_lowest_glibc_its_tags_name(
+        self, tags: list[str], need: tuple[int, int] | None
+    ) -> None:
+        assert smoke.wheel_glibc(tags) == need
+
+    def test_a_leg_is_held_to_its_strictest_containing_stack(self) -> None:
+        assert smoke.glibc_floor_for({"serving", "storage", "hf"}, "aarch64") == (2, 34)
+        # `storage` sits inside every stack, so the strictest (lowest) floor applies.
+        assert smoke.glibc_floor_for({"storage"}, "aarch64") == (2, 28)
+        assert smoke.glibc_floor_for({"serving", "finetuning"}, "x86_64") is None
+        assert smoke.glibc_floor_for({"storage"}, "riscv64") is None
+
+    @staticmethod
+    def _installed(monkeypatch: pytest.MonkeyPatch, *wheels: tuple[str, str]) -> None:
+        class Dist:
+            def __init__(self, name: str, tag: str) -> None:
+                self.metadata = {"Name": name}
+                self.version = "1.0"
+                self._wheel = f"Wheel-Version: 1.0\nTag: {tag}\n"
+
+            def read_text(self, filename: str) -> str | None:
+                return self._wheel if filename == "WHEEL" else None
+
+        monkeypatch.setattr(smoke.sys, "platform", "linux")
+        monkeypatch.setattr(smoke.platform, "machine", lambda: "x86_64")
+        monkeypatch.setattr(
+            smoke.importlib.metadata, "distributions", lambda: [Dist(n, t) for n, t in wheels]
+        )
+
+    def test_wheels_within_the_floor_pass(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._installed(
+            monkeypatch,
+            ("torch", "cp314-cp314-manylinux_2_28_x86_64"),
+            ("pydantic", "py3-none-any"),
+        )
+        smoke.check_runner_glibc({"serving", "storage", "hf"})
+
+    def test_a_wheel_above_the_floor_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._installed(monkeypatch, ("newlib", "cp314-cp314-manylinux_2_34_x86_64"))
+        with pytest.raises(smoke.SmokeError, match=re.escape("newlib==1.0 needs glibc 2.34")):
+            smoke.check_runner_glibc({"serving", "storage", "hf"})
+
+    def test_a_wheel_built_here_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._installed(monkeypatch, ("native", "cp314-cp314-linux_x86_64"))
+        with pytest.raises(smoke.SmokeError, match="built from source"):
+            smoke.check_runner_glibc({"storage"})
 
 
 def test_scoring_smoke_uses_analytic_reference_values() -> None:

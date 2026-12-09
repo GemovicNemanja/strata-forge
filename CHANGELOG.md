@@ -15,10 +15,12 @@ to `dev`; cutting a release renames that heading to the version and its date (se
   `RUNNER_REQUIREMENTS_VERSION`). Python 3.14 with pip (from `requires-python`; the host need not
   provide it), Linux on `x86_64` / `aarch64`, per-stack glibc floors from the locked wheels
   (serving 2.28 / 2.34 on `aarch64`; finetuning and CPU 2.28), the locked torch's CUDA 13 runtime
-  and NVIDIA's driver floor for it (580, `CUDA_DRIVER_FLOOR`), and the binaries the engine runs.
-  GPU compute capability and free disk are published as unknown with their reasons. A unit test
-  re-derives every value from `pyproject.toml`, `uv.lock` and the source, and the clean install
-  checks that a fresh torch is still the published CUDA major.
+  and NVIDIA's driver floor for it (580, `CUDA_DRIVER_FLOOR`), and the binaries the engine runs,
+  each with its scope (`ssh_backend`, exactly `backends.ssh.REMOTE_COMMANDS`; `runners`;
+  `plugin_runs`). GPU compute capability and free disk are published as unknown with their
+  reasons. A unit test re-derives every value from `pyproject.toml`, `uv.lock` and the source, and
+  the clean install checks that a fresh torch is still the published CUDA major and that no fresh
+  wheel needs a newer glibc than published (on `x86_64`).
 - `strata_forge.training.memory`: a run's peak GPU memory estimated from the model's metadata
   (`config.json` plus the safetensors header or the Hub's per-dtype parameter counts; never the
   weights). `model_shape` reduces the metadata, bounded against untrusted values (at most 4,096

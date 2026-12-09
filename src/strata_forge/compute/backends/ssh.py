@@ -27,7 +27,7 @@ import contextlib
 import shlex
 import uuid
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -43,7 +43,31 @@ from strata_forge.compute.backends.base import (
 from strata_forge.compute.job import ConsoleChunk, Job, JobStatus
 from strata_forge.compute.task import SECRETS_FILE_NAME, Task, render_secrets_payload
 
-__all__ = ["SSHBackend"]
+__all__ = ["REMOTE_COMMANDS", "SSHBackend"]
+
+#: Every program, other than shell builtins, that the scripts this backend runs on the remote host
+#: invoke. They are the backend's prerequisites on that host, published as the SSH tools of
+#: :func:`strata_forge.compute.runner_requirements`; a test holds the scripts to this list and the
+#: list to the published one, so a script that starts using another program fails until both say so.
+REMOTE_COMMANDS: Final[tuple[str, ...]] = (
+    "base64",
+    "bash",
+    "cat",
+    "chmod",
+    "find",
+    "head",
+    "mkdir",
+    "nohup",
+    "ps",
+    "rm",
+    "seq",
+    "sh",
+    "sleep",
+    "tail",
+    "touch",
+    "tr",
+    "wc",
+)
 
 
 _PID_FILE = "forge.pid"

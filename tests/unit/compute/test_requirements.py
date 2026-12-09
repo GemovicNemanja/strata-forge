@@ -8,6 +8,7 @@ glibc, a new ``shutil.which``) fails here until the contract says so.
 
 from __future__ import annotations
 
+import ast
 import re
 import tomllib
 from functools import cache
@@ -20,6 +21,7 @@ from packaging.markers import Marker
 from packaging.specifiers import SpecifierSet
 
 from strata_forge.compute import RUNNER_REQUIREMENTS, RunnerRequirements, runner_requirements
+from strata_forge.compute.backends.ssh import REMOTE_COMMANDS
 from strata_forge.compute.requirements import CUDA_DRIVER_FLOOR, RUNNER_REQUIREMENTS_VERSION
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -204,7 +206,6 @@ def test_cuda_runtime_and_driver_floor_follow_the_locked_torch(stack: str, arch:
     assert runtime == gpu.cuda_runtime
     assert int(runtime.split(".")[0]) == gpu.cuda_major
     assert gpu.cuda_major in CUDA_DRIVER_FLOOR, "add NVIDIA's driver floor for this CUDA major"
-    assert gpu.driver_minimum == CUDA_DRIVER_FLOOR[gpu.cuda_major]
     # Torch's own CUDA libraries are one major, the runtime's.
     cuda_libs = [n for n in torch_deps if re.fullmatch(r"nvidia-.+-cu\d+", n)]
     assert cuda_libs
@@ -215,7 +216,8 @@ def test_driver_floors_are_nvidias_table() -> None:
     """NVIDIA CUDA Toolkit release notes, Table 3, "CUDA Toolkit and Minimum Required Driver
     Version for CUDA Minor Version Compatibility". Restated here so an edit to the published table
     is a deliberate change made against NVIDIA's, never a typo."""
-    assert CUDA_DRIVER_FLOOR == {13: 580}
+    assert dict(CUDA_DRIVER_FLOOR) == {13: 580}
+    assert RUNNER_REQUIREMENTS.gpu.driver_minimum == 580
 
 
 def test_the_cpu_stack_installs_no_cuda() -> None:
@@ -231,22 +233,97 @@ def test_unknown_floors_say_why_and_known_ones_do_not() -> None:
 
 
 def test_every_binary_the_source_looks_up_is_published() -> None:
-    looked_up = {
-        match
-        for path in _SRC.rglob("*.py")
-        for match in re.findall(r'shutil\.which\("([^"]+)"\)', path.read_text(encoding="utf-8"))
-    }
+    sources = [path.read_text(encoding="utf-8") for path in _SRC.rglob("*.py")]
+    looked_up = {m for text in sources for m in re.findall(r'shutil\.which\("([^"]+)"\)', text)}
+    # A program run through `sudo -n` is looked up by sudo, not by shutil.which.
+    run_by_sudo = {m for text in sources for m in re.findall(r'sudo,\s*"-n",\s*"([^"]+)"', text)}
     assert looked_up
+    assert run_by_sudo
     published = {tool.name for tool in RUNNER_REQUIREMENTS.tools}
-    assert looked_up <= published, sorted(looked_up - published)
+    assert looked_up | run_by_sudo <= published, sorted((looked_up | run_by_sudo) - published)
 
 
-def test_every_published_ssh_tool_is_one_the_backend_runs() -> None:
-    source = (_SRC / "compute" / "backends" / "ssh.py").read_text(encoding="utf-8")
-    ssh_tools = [t.name for t in RUNNER_REQUIREMENTS.tools if "SSH backend" in t.needed_for]
-    assert {"bash", "sh"} <= set(ssh_tools)
-    for name in ssh_tools:
-        assert re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", source), name
+# What the remote scripts may use without it being a prerequisite: shell keywords and builtins.
+_SHELL_BUILTINS = frozenset(
+    {
+        "break", "case", "cd", "do", "done", "echo", "esac", "exit", "export", "fi", "for", "if",
+        "kill", "printf", "pwd", "set", "test", "then", "trap", "true", "umask", "unset", "while",
+    }
+)  # fmt: skip
+_SHELL_SYNTAX = re.compile(r"[;|&>]|\$\(|\s-c\s")
+_COMMAND_WORD = re.compile(
+    r"(?:^|;|&&|\|\||\||\$\(|\(\s|\{\s|\b(?:then|do|else)\s)\s*([A-Za-z_][\w.-]*)(?![\w.-]*=)"
+)
+
+
+def _shell_strings(path: Path) -> list[str]:
+    """The string literals of ``path`` that are shell, never its comments, docstrings or error
+    messages. An f-string's interpolations read as ``@``, which no command word starts with."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    parent = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+    docstrings = {
+        id(n.body[0].value)
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef)
+        and n.body
+        and isinstance(n.body[0], ast.Expr)
+        and isinstance(n.body[0].value, ast.Constant)
+    }
+
+    def is_message(node: ast.AST) -> bool:
+        while id(node) in parent:
+            node = parent[id(node)]
+            if isinstance(node, ast.Raise):
+                return True
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id in {"err", "msg"} for t in node.targets
+            ):
+                return True
+        return False
+
+    parts = {id(v) for n in ast.walk(tree) if isinstance(n, ast.JoinedStr) for v in n.values}
+    texts: list[str] = []
+    for node in ast.walk(tree):
+        if is_message(node):
+            continue
+        if isinstance(node, ast.JoinedStr):
+            texts.append(
+                "".join(str(v.value) if isinstance(v, ast.Constant) else " @ " for v in node.values)
+            )
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in docstrings
+            and id(node) not in parts
+        ):
+            texts.append(node.value)
+    return [t for t in texts if _SHELL_SYNTAX.search(t)]
+
+
+def _commands(texts: list[str]) -> set[str]:
+    return {word for text in texts for word in _COMMAND_WORD.findall(text)} - _SHELL_BUILTINS
+
+
+def test_the_command_scan_sees_a_new_program() -> None:
+    assert _commands(["touch @ 2>/dev/null; timeout 5 stat @; kill -TERM -- @"]) == {
+        "touch",
+        "timeout",
+    }
+    assert _commands(["bash -c @"]) == {"bash"}
+
+
+def test_the_ssh_scripts_use_exactly_the_remote_commands() -> None:
+    """Every program the SSH backend's remote scripts start (the secrets guard in ``base.py``
+    included) is in ``REMOTE_COMMANDS``, and every entry there is used."""
+    backends = _SRC / "compute" / "backends"
+    used = _commands(_shell_strings(backends / "ssh.py") + _shell_strings(backends / "base.py"))
+    assert used == set(REMOTE_COMMANDS)
+
+
+def test_the_published_ssh_tools_are_the_remote_commands() -> None:
+    ssh_tools = [t.name for t in RUNNER_REQUIREMENTS.tools if t.scope == "ssh_backend"]
+    assert sorted(ssh_tools) == sorted(REMOTE_COMMANDS)
+    assert all(t.required for t in RUNNER_REQUIREMENTS.tools if t.scope == "ssh_backend")
 
 
 def test_tool_names_are_unique() -> None:
