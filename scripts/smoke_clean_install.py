@@ -43,11 +43,11 @@ Usage::
 The argument is the extras string the venv was installed with; it selects which checks apply.
 Exits non-zero when any check fails, after running all of them.
 
-``--resolve-on-floor EXTRAS [INDEX]`` resolves the extras afresh, without the lockfile and with
-binary wheels only (an sdist would need a compiler), for every glibc floor ``runner_requirements()`` publishes for their stack
-(``x86_64`` and ``aarch64`` alike, whatever this job runs on), and exits non-zero when one does
-not resolve. It runs as its own workflow step: it reaches the package index, which the checks
-above never do.
+``--resolve-on-floor EXTRAS [INDEX]`` resolves the extras afresh, without the lockfile, for every
+glibc floor ``runner_requirements()`` publishes for their stack (``x86_64`` and ``aarch64`` alike,
+whatever this job runs on): once as an installer would and once with binary wheels only (an sdist
+would need a compiler). It exits non-zero when either fails or the two pin different versions. It
+runs as its own workflow step: it reaches the package index, which the checks above never do.
 
 ``--write-override PATH TEXT`` validates the drill's override requirements and writes them to
 ``PATH``, one per line; it needs only the standard library, so it runs before the install.
@@ -396,33 +396,66 @@ def floor_platforms(extras: set[str]) -> list[str]:
 
 
 def floor_resolve_command(
-    uv: str, extras: set[str], python_platform: str, *, pyproject: Path, index: str
+    uv: str,
+    extras: set[str],
+    python_platform: str,
+    *,
+    pyproject: Path,
+    index: str,
+    binary_only: bool = True,
 ) -> list[str]:
-    """A fresh, unlocked resolve of ``extras`` for ``python_platform``, binary wheels only.
+    """A fresh, unlocked resolve of ``extras`` for ``python_platform``.
 
     It answers what a run's machine on that floor would face: the same specifiers, no lockfile,
-    no constraints, no user config, the public index, and no sdist (an sdist would need a
-    compiler, which the runner requirements do not publish). It resolves only: nothing is
-    downloaded beyond metadata and nothing is built or run.
+    no constraints, no user config, the public index. ``binary_only`` admits wheels alone (an
+    sdist would need a compiler, which the runner requirements do not publish); without it the
+    resolve is the one an installer makes, which may pick a newer version's sdist. It prints the
+    pins and installs nothing.
     """
     from strata_forge.compute import runner_requirements
 
     major, minor = runner_requirements().python.minimum
     command = [uv, "pip", "compile", str(pyproject), "--no-config", "--default-index", index]
     command += ["--python-version", f"{major}.{minor}", "--python-platform", python_platform]
-    command += ["--only-binary", ":all:", "--no-header", "--quiet"]
+    if binary_only:
+        command += ["--only-binary", ":all:"]
+    command += ["--no-header", "--no-annotate", "--quiet"]
     for extra in sorted(extras):
         command += ["--extra", extra]
     return command
 
 
+def resolved_pins(text: str) -> dict[str, str]:
+    """``name==version`` lines of a compile's output, by normalised name."""
+    pins: dict[str, str] = {}
+    for line in text.splitlines():
+        requirement = line.split("#", 1)[0].strip()
+        if "==" not in requirement:
+            continue
+        name, version = requirement.split("==", 1)
+        pins[re.sub(r"[-_.]+", "-", name.split("[", 1)[0].strip()).lower()] = version.strip()
+    return pins
+
+
+def pin_differences(installer: dict[str, str], binary: dict[str, str]) -> list[str]:
+    """Each package the binary-only resolve settles differently from the installer's, named."""
+    return [
+        f"{name} {installer.get(name, 'absent')} -> {binary.get(name, 'absent')}"
+        for name in sorted(installer.keys() | binary.keys())
+        if installer.get(name) != binary.get(name)
+    ]
+
+
 def resolve_on_floor(extras_arg: str, index: str = _DEFAULT_INDEX) -> int:
-    """Resolve the leg's extras on every published floor; 0 only when every resolve succeeds.
+    """Resolve the leg's extras on every published floor; 0 only when every check passes.
 
     The published floors are derived from the lockfile, and reading an installed wheel's tags
     measures the machine that installed it (an installer picks the most specific wheel the host
     supports), not the oldest glibc the release can run on. So each floor is asked directly, for
-    both architectures, whatever this job runs on.
+    both architectures, whatever this job runs on, twice: as an installer resolves (sdists
+    allowed) and with binary wheels only. A binary-only resolve can backtrack to an older version
+    that has a wheel where an installer would take the newest version's sdist and compile it, so
+    the two must pin the same versions.
     """
     extras = selected_extras(extras_arg)
     platforms = floor_platforms(extras)
@@ -437,21 +470,40 @@ def resolve_on_floor(extras_arg: str, index: str = _DEFAULT_INDEX) -> int:
     failures = 0
     for python_platform in platforms:
         name = f"{extras_arg} resolves with binary wheels on {python_platform}"
-        done = subprocess.run(  # noqa: S603 -- fixed argv, uv resolved from PATH, no shell
-            floor_resolve_command(uv, extras, python_platform, pyproject=pyproject, index=index),
-            check=False,
-            stdout=subprocess.DEVNULL,
-        )
-        if done.returncode == 0:
-            print(f"ok    {name}")
-        else:
-            failures += 1
-            print(f"FAIL  {name}")
-            annotate(
-                "error",
-                f"clean install: {name}",
-                "no binary-only resolution on the published floor; see uv's output above",
+        outputs: list[str | None] = []
+        for binary_only in (False, True):
+            done = subprocess.run(  # noqa: S603 -- fixed argv, uv resolved from PATH, no shell
+                floor_resolve_command(
+                    uv,
+                    extras,
+                    python_platform,
+                    pyproject=pyproject,
+                    index=index,
+                    binary_only=binary_only,
+                ),
+                check=False,
+                stdout=subprocess.PIPE,
+                text=True,
             )
+            outputs.append(done.stdout if done.returncode == 0 else None)
+        installer, binary = outputs
+        if installer is None or binary is None:
+            which = "an installer's" if installer is None else "a binary-only"
+            reason = f"{which} resolution failed on the published floor; see uv's output above"
+        else:
+            changed = pin_differences(resolved_pins(installer), resolved_pins(binary))
+            reason = (
+                "binary wheels only settles differently from an installer, which would build "
+                f"from source: {'; '.join(changed)}"
+                if changed
+                else ""
+            )
+        if not reason:
+            print(f"ok    {name}")
+            continue
+        failures += 1
+        print(f"FAIL  {name}: {reason}")
+        annotate("error", f"clean install: {name}", reason)
     return 1 if failures else 0
 
 

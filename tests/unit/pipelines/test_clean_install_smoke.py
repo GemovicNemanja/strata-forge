@@ -15,7 +15,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
@@ -27,6 +27,9 @@ from strata_forge.training.dataset_format import (
     validate_mapping,
 )
 from strata_forge.training.methods import enabled_methods
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "smoke_clean_install.py"
 
@@ -229,7 +232,7 @@ class TestGlibcFloor:
         assert "aarch64-manylinux_2_34" in platforms
         assert smoke.floor_platforms(smoke.selected_extras("all")) == []
 
-    def test_the_resolve_is_fresh_binary_only_and_for_the_floor(self) -> None:
+    def test_the_binary_resolve_is_fresh_binary_only_and_for_the_floor(self) -> None:
         command = smoke.floor_resolve_command(
             "uv",
             {"storage", "hf"},
@@ -253,39 +256,79 @@ class TestGlibcFloor:
             a.startswith(("--constraint", "-c", "--locked", "--frozen")) for a in command
         )
 
-    def test_a_failed_resolve_fails_the_step(
-        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-    ) -> None:
+    def test_the_installer_resolve_admits_sdists(self) -> None:
+        command = smoke.floor_resolve_command(
+            "uv",
+            {"storage"},
+            "x86_64-manylinux_2_28",
+            pyproject=Path("/repo/pyproject.toml"),
+            index="https://pypi.org/simple",
+            binary_only=False,
+        )
+        assert "--only-binary" not in command
+        assert dict(itertools.pairwise(command))["--python-platform"] == "x86_64-manylinux_2_28"
+
+    def test_pins_are_read_and_compared_by_normalised_name(self) -> None:
+        pins = smoke.resolved_pins("Foo_Bar==1.0\n# comment\nbaz[x]==2.0  # via q\n\n")
+        assert pins == {"foo-bar": "1.0", "baz": "2.0"}
+        assert smoke.pin_differences({"a": "1", "b": "2"}, {"a": "1", "b": "1", "c": "3"}) == [
+            "b 2 -> 1",
+            "c absent -> 3",
+        ]
+
+    @staticmethod
+    def _fake_uv(
+        monkeypatch: pytest.MonkeyPatch, answer: Callable[[list[str]], tuple[int, str]]
+    ) -> list[list[str]]:
         ran: list[list[str]] = []
 
         class Done:
-            def __init__(self, returncode: int) -> None:
+            def __init__(self, returncode: int, stdout: str) -> None:
                 self.returncode = returncode
+                self.stdout = stdout
 
-        def run(argv: list[str], *, check: bool, stdout: int) -> Done:
+        def run(argv: list[str], *, check: bool, stdout: int, text: bool) -> Done:
             ran.append(argv)
-            return Done(1 if "aarch64-manylinux_2_34" in argv else 0)
+            return Done(*answer(argv))
 
         monkeypatch.setattr(smoke.shutil, "which", _which)
         monkeypatch.setattr(smoke.subprocess, "run", run)
+        return ran
+
+    def test_a_failed_resolve_fails_the_step(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        ran = self._fake_uv(
+            monkeypatch,
+            lambda argv: (1, "") if "aarch64-manylinux_2_34" in argv else (0, "vllm==1\n"),
+        )
         assert smoke.resolve_on_floor("serving,storage,hf") == 1
-        assert len(ran) == 2
+        assert len(ran) == 4  # an installer's and a binary-only resolve per floor
         out = capsys.readouterr().out
         assert "ok    serving,storage,hf resolves with binary wheels on x86_64-manylinux_" in out
         assert (
             "FAIL  serving,storage,hf resolves with binary wheels on aarch64-manylinux_2_34" in out
         )
 
-    def test_every_resolve_passing_passes(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        class Done:
-            returncode = 0
+    def test_a_binary_only_backtrack_fails_naming_the_package(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """An installer takes the newest version's sdist and compiles it; binary-only quietly
+        settles on an older wheel. The difference is the finding."""
 
-        monkeypatch.setattr(smoke.shutil, "which", _which)
+        def answer(argv: list[str]) -> tuple[int, str]:
+            if "--only-binary" in argv:
+                return 0, "pydantic==2.14.4\nnative-ext==1.2.0\n"
+            return 0, "pydantic==2.14.4\nnative-ext==1.3.0\n"
 
-        def run(argv: list[str], *, check: bool, stdout: int) -> Done:
-            return Done()
+        self._fake_uv(monkeypatch, answer)
+        assert smoke.resolve_on_floor("storage") == 1
+        out = capsys.readouterr().out
+        assert "native-ext 1.3.0 -> 1.2.0" in out
+        assert "pydantic" not in out.split("FAIL", 1)[1].split("\n", 1)[0]
 
-        monkeypatch.setattr(smoke.subprocess, "run", run)
+    def test_every_resolve_agreeing_passes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._fake_uv(monkeypatch, lambda argv: (0, "pydantic==2.14.4\n"))
         assert smoke.resolve_on_floor("storage") == 0
 
     def test_the_all_leg_is_skipped_not_passed(self, capsys: pytest.CaptureFixture[str]) -> None:

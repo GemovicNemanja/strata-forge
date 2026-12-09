@@ -21,8 +21,8 @@ to `dev`; cutting a release renames that heading to the version and its date (se
   `plugin_runs`). GPU compute capability and free disk are published as unknown with their
   reasons. A unit test re-derives every value from `pyproject.toml`, `uv.lock` and the source, and
   the clean install checks that a fresh torch is still the published CUDA major and that each leg's
-  extras resolve afresh with binary wheels only on every published glibc floor
-  (`--resolve-on-floor`, both architectures).
+  extras resolve afresh with binary wheels only on every published glibc floor, pinning the same
+  versions as an installer's resolve (`--resolve-on-floor`, both architectures).
 - `strata_forge.training.memory`: a run's peak GPU memory estimated from the model's metadata
   (`config.json` plus the safetensors header or the Hub's per-dtype parameter counts; never the
   weights). `model_shape` reduces the metadata, bounded against untrusted values (at most 4,096

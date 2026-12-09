@@ -1888,8 +1888,11 @@ locked 0.27.1 / 2.13.0, still CUDA 13 builds) and, as its own step
 (``smoke_clean_install.py --resolve-on-floor``), that each leg's extras resolve
 afresh with binary wheels only (``uv pip compile --only-binary :all:
 --python-platform <arch>-manylinux_<floor>``, no lockfile) on every published
-floor, ``x86_64`` and ``aarch64`` alike; binary-only also means no compiler is
-needed. It never reads the installed wheels' tags: an installer picks the most
+floor, ``x86_64`` and ``aarch64`` alike, and that this pins the same versions as
+the same resolve with sdists allowed. A binary-only resolve can backtrack to an
+older version that has a wheel where an installer would take the newest
+version's sdist and compile it; the check names any package the two settle
+differently, so binary-only also means no compiler is needed. It never reads the installed wheels' tags: an installer picks the most
 specific wheel the host supports, so those measure the runner, not the floor,
 and a wheel's own ``WHEEL`` file may name a bare ``linux_x86_64`` platform even
 when it was published as ``manylinux`` (vLLM's does).
