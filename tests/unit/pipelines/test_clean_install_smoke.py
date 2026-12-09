@@ -188,6 +188,13 @@ class TestPlan:
         assert not any(name.startswith("finetune ") or "vllm" in name for name in names)
         assert "a dataset recipe writes and reads back its Parquet" not in names
 
+    def test_only_a_cuda_stack_checks_the_published_cuda_major(self) -> None:
+        check = "torch is the published CUDA major"
+        for extras in ("serving,storage,hf", "finetuning,storage", "all"):
+            assert check in self._names(extras)
+        for extras in ("scoring,storage,hf", "storage", "query,storage", "storage,hf"):
+            assert check not in self._names(extras)
+
     def test_hub_push_check_runs_against_the_installed_library(self) -> None:
         smoke.check_hub_push()
 

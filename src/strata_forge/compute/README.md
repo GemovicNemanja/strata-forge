@@ -32,6 +32,12 @@ itself, with the run's own token, and serves that local snapshot with
 the Hub switched off. `build_vllm_task(served_model_name=...)` keeps
 the served model addressable by its Hub id.
 
+`runner_requirements()` publishes what a machine needs to run the
+remote runners: Python, platform and glibc, the CUDA major and NVIDIA
+driver floor of the pinned torch, and the binaries the engine runs. A
+floor nothing in the package determines (free disk, GPU compute
+capability) is published as unknown with its reason.
+
 See [ADR 0013](../../../docs/architecture/adr/0013-compute-task-and-backend-shapes.md)
 for the task-as-data + Protocol design rationale,
 [ADR 0019](../../../docs/architecture/adr/0019-secrets-travel-beside-the-task.md)

@@ -29,7 +29,7 @@ for the task-as-data + Protocol design rationale.
 ## Boundaries
 
 - **Owns:** ``task.py``, ``job.py``, ``backends/`` (local +
-  ssh + skypilot), ``batch.py``, ``serving.py``, helper YAML /
+  ssh + skypilot), ``batch.py``, ``serving.py``, ``requirements.py``, helper YAML /
   lifecycle utilities.
 - **Imports from inside ``forge``:** :mod:`strata_forge.core` (errors,
   ids), :mod:`strata_forge.config` (settings — backends pick up host /
@@ -62,6 +62,12 @@ The module's ``__init__.py`` re-exports:
   :class:`SSHBackend`, :class:`SkyPilotBackend`.
 - Batch inference: :class:`BatchInferenceRunner`,
   :class:`BatchInferenceResult`.
+- Runner requirements: :func:`runner_requirements`,
+  :data:`RUNNER_REQUIREMENTS`, :data:`RUNNER_REQUIREMENTS_VERSION`,
+  :class:`RunnerRequirements` (``requirements.py``: what a machine
+  needs to run the remote runners, every value derived from
+  ``requires-python``, ``uv.lock`` or the source, an underivable floor
+  ``None`` with its reason).
 - Serving helpers: :func:`build_vllm_task`,
   :func:`build_tgi_task`, :func:`build_sglang_task`,
   :func:`serving_endpoint`, :func:`wait_for_endpoint`,
@@ -163,3 +169,6 @@ or :class:`ValueError` for input validation.
 - Adding a new optional dep to ``[compute]``.
 - Changing the lifecycle state machine.
 - Adding a new top-level public class/function to ``__init__.py``.
+- Shelling out to a new binary, or a dependency change that moves a
+  runner requirement: update ``requirements.py`` in the same change
+  (``tests/unit/compute/test_requirements.py`` fails until you do).

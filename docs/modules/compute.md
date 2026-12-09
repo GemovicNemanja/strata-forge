@@ -47,6 +47,7 @@ Source: [`src/strata_forge/compute/`](../../src/strata_forge/compute/).
 - [Job lifecycle](#job-lifecycle)
   - [Evaluation runner](#evaluation-runner)
   - [The runner contract](#the-runner-contract)
+  - [Runner requirements](#runner-requirements)
 - [Backend protocol](#backend-protocol)
   - [Cleanup is verified](#cleanup-is-verified)
 - [LocalBackend](#localbackend)
@@ -1830,6 +1831,51 @@ that version (an exact ``==`` also upgrades a warm machine, because the
 older copy no longer satisfies the requirement) or, for a git ref, to
 exactly that commit, and force a reinstall only when the machine's recorded
 commit differs.
+
+### Runner requirements
+
+The runner contract above is what an orchestrator does; ``runner_requirements()``
+is what a MACHINE needs. It returns one frozen, versioned
+``RunnerRequirements`` (``RUNNER_REQUIREMENTS``; shape version
+``RUNNER_REQUIREMENTS_VERSION``) that a control plane reads from the release it
+installs, to check a compute target and to word what it lacks, instead of
+keeping its own copy:
+
+```python
+from strata_forge.compute import runner_requirements
+
+req = runner_requirements()
+req.python.minimum            # (3, 14), from requires-python
+req.gpu.driver_minimum        # 580: NVIDIA driver branch for the locked CUDA 13 torch
+req.stack("serving").glibc    # per-architecture glibc floors of vLLM's locked wheels
+req.disk.free_bytes_minimum   # None: unknown, reason in req.disk.unknown_because
+```
+
+| Field | Value | Source |
+|---|---|---|
+| `python.minimum` | 3.14, with pip | `requires-python`; the host need not provide it (a control plane may install a standalone CPython, e.g. with uv) |
+| `platform` | Linux, `x86_64` / `aarch64` | the `manylinux` wheel tags of the locked torch and vLLM |
+| `stacks[].glibc` | serving 2.28 (`x86_64`) / 2.34 (`aarch64`); finetuning and cpu 2.28 | the highest of each locked wheel's lowest `manylinux_2_X` over the stack's closure on Linux |
+| `stacks[].tested_against` | torch 2.13.0, vLLM 0.27.1, bitsandbytes 0.50.2 | `uv.lock` |
+| `gpu.cuda_major` / `cuda_runtime` | 13 / 13.0.96 | torch's `cuda-toolkit` dependency in `uv.lock` |
+| `gpu.driver_minimum` | 580 | NVIDIA CUDA Toolkit release notes, Table 3 (minor version compatibility, CUDA 13.x), held in `CUDA_DRIVER_FLOOR` |
+| `gpu.compute_capability_minimum` | unknown | set by the torch and vLLM build configuration, which no metadata records |
+| `disk.free_bytes_minimum` | unknown | the engine declares and checks no floor; the model cache depends on the model |
+| `tools` | `bash`, `sh`, a POSIX userland (required); `nvidia-smi`, `git`, `bwrap`, `sudo`, `setpriv` (optional) | the SSH backend's scripts and every `shutil.which` in the source |
+
+Three stacks group the runners by what they install: ``serving``
+(``serving,scoring,storage,hf``: batch inference, graded evaluation,
+benchmark, a generating recipe), ``finetuning`` (``finetuning,storage``) and
+``cpu`` (``query,scoring,storage,hf``: evaluation, recipe, dataset save, hub
+push, plugin). Every extras string in the clean-install matrix sits inside one
+of them.
+
+``tests/unit/compute/test_requirements.py`` re-derives every value from
+``pyproject.toml``, ``uv.lock`` and the source, so a re-lock that moves torch to
+another CUDA major, a wheel that needs a newer glibc, or a new
+``shutil.which`` fails until the contract is updated. A run installs the engine
+WITHOUT the lockfile, so the nightly clean install also checks that a fresh
+torch is still a build of ``gpu.cuda_major``.
 
 ## Backend protocol
 

@@ -32,6 +32,8 @@ It constructs, offline, everything a run constructs before it loads weights:
   timings parquet;
 - a dataset save's locked-down DuckDB: one view over a local Parquet file, a read outside the
   allowed paths refused by the engine, and the query written as Hub-named shards and read back;
+- on a CUDA stack, that torch is a build of the CUDA major ``runner_requirements()`` publishes
+  (the NVIDIA driver floor follows it);
 - every top-level module import and the CLI's ``--help``.
 
 Usage::
@@ -350,6 +352,29 @@ def check_module_imports() -> None:
             failed.append(f"{name}: {type(exc).__name__}: {exc}")
     if failed:
         raise SmokeError("; ".join(failed))
+
+
+def check_runner_cuda() -> None:
+    """A fresh torch is a build of the CUDA major the runner requirements publish.
+
+    The requirements are derived from the lockfile, but a run's machine installs without it, so a
+    torch release on a new CUDA major (a new NVIDIA driver floor) would reach a run unannounced.
+    """
+    import torch
+
+    from strata_forge.compute import runner_requirements
+
+    built = torch.version.cuda
+    if sys.platform.startswith("linux") and not built:
+        msg = f"torch {torch.__version__} on Linux is not a CUDA build"
+        raise SmokeError(msg)
+    expected = runner_requirements().gpu.cuda_major
+    if built and int(built.split(".")[0]) != expected:
+        msg = (
+            f"torch {torch.__version__} is built for CUDA {built}, but the runner requirements "
+            f"publish CUDA {expected}: update strata_forge/compute/requirements.py"
+        )
+        raise SmokeError(msg)
 
 
 def check_scoring() -> None:
@@ -1872,6 +1897,8 @@ def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
     ]
     if "scoring" in extras:
         checks.append(("classification point metrics and temperature", check_scoring))
+    if extras & {"serving", "finetuning"}:
+        checks.append(("torch is the published CUDA major", check_runner_cuda))
     if "finetuning" in extras:
         for method, fmt, adapter in finetune_cases():
 
