@@ -106,12 +106,32 @@ def _closure(extras: tuple[str, ...], arch: str) -> dict[str, dict[str, Any]]:
     return found
 
 
+def _runs_on_cpython_314(python_tags: str, abi_tags: str) -> bool:
+    """Whether a wheel with these (possibly compressed, ``.``-joined) tags loads in the runners'
+    interpreter: CPython 3.14 with the GIL. A free-threaded ``cp314t`` wheel does not, and an
+    ``abi3`` wheel does only when built for 3.14 or earlier."""
+    for python in python_tags.split("."):
+        for abi in abi_tags.split("."):
+            if abi == "cp314" and python == "cp314":
+                return True
+            if abi == "abi3" and re.fullmatch(r"cp3(\d+)", python) and int(python[3:]) <= 14:
+                return True
+            if abi == "none" and (
+                python in {"py3", "cp314"}
+                or (re.fullmatch(r"py3(\d+)", python) is not None and int(python[3:]) <= 14)
+            ):
+                return True
+    return False
+
+
 def _wheel_glibc(package: dict[str, Any], arch: str) -> tuple[int, int] | None:
-    """The lowest glibc any of the package's wheels for ``arch`` installs on; (0, 0) for a pure
-    wheel, None when no wheel fits (pip would have to build it)."""
+    """The lowest glibc any of the package's wheels installs on for CPython 3.14 on ``arch``;
+    (0, 0) for a pure wheel, None when no wheel fits (pip would have to build it)."""
     best: tuple[int, int] | None = None
     for wheel in package.get("wheels", []):
-        platform = wheel["url"].rsplit("/", 1)[1].removesuffix(".whl").split("-")[-1]
+        python, abi, platform = wheel["url"].rsplit("/", 1)[1].removesuffix(".whl").split("-")[-3:]
+        if not _runs_on_cpython_314(python, abi):
+            continue
         if platform == "any":
             return (0, 0)
         if arch not in platform:
@@ -122,6 +142,26 @@ def _wheel_glibc(package: dict[str, Any], arch: str) -> tuple[int, int] | None:
         if floors and (best is None or min(floors) < best):
             best = min(floors)
     return best
+
+
+def test_only_wheels_the_interpreter_loads_count() -> None:
+    assert _runs_on_cpython_314("cp314", "cp314")
+    assert _runs_on_cpython_314("cp39", "abi3")
+    assert _runs_on_cpython_314("py3", "none")
+    assert _runs_on_cpython_314("py37", "none")
+    assert _runs_on_cpython_314("py2.py3", "none")
+    assert not _runs_on_cpython_314("cp314", "cp314t")
+    assert not _runs_on_cpython_314("cp315", "abi3.abi3t")
+    # llguidance 1.7.6's x86_64 wheels: a free-threaded one for an old glibc, abi3 for 2.31.
+    llguidance = {
+        "wheels": [
+            {
+                "url": "x/llguidance-1.7.6-cp314-cp314t-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+            },
+            {"url": "x/llguidance-1.7.6-cp39-abi3-manylinux_2_31_x86_64.whl"},
+        ]
+    }
+    assert _wheel_glibc(llguidance, "x86_64") == (2, 31)
 
 
 def test_the_function_returns_the_published_constant() -> None:

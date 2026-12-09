@@ -34,8 +34,7 @@ It constructs, offline, everything a run constructs before it loads weights:
   allowed paths refused by the engine, and the query written as Hub-named shards and read back;
 - on a CUDA stack, that torch is a build of the CUDA major ``runner_requirements()`` publishes
   (the NVIDIA driver floor follows it);
-- that no installed wheel needs a newer glibc than the floor ``runner_requirements()`` publishes
-  for the leg's stack (on this job's x86_64 runner; aarch64 is held by the lockfile test only);
+- that every installed distribution came from a published wheel, none built here from an sdist;
 - every top-level module import and the CLI's ``--help``.
 
 Usage::
@@ -44,6 +43,12 @@ Usage::
 
 The argument is the extras string the venv was installed with; it selects which checks apply.
 Exits non-zero when any check fails, after running all of them.
+
+``--resolve-on-floor EXTRAS [INDEX]`` resolves the extras afresh, without the lockfile and with
+binary wheels only, for every glibc floor ``runner_requirements()`` publishes for their stack
+(``x86_64`` and ``aarch64`` alike, whatever this job runs on), and exits non-zero when one does
+not resolve. It runs as its own workflow step: it reaches the package index, which the checks
+above never do.
 
 ``--write-override PATH TEXT`` validates the drill's override requirements and writes them to
 ``PATH``, one per line; it needs only the standard library, so it runs before the install.
@@ -71,9 +76,9 @@ import importlib.util
 import inspect
 import json
 import pkgutil
-import platform
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -137,6 +142,8 @@ _OVERRIDE_TOKEN = re.compile(
 )
 
 _OVERRIDE_FLAG = "--write-override"
+_FLOOR_FLAG = "--resolve-on-floor"
+_DEFAULT_INDEX = "https://pypi.org/simple"
 
 
 class SmokeSkipped(Exception):  # noqa: N818 -- an outcome, not an error
@@ -361,29 +368,6 @@ def check_module_imports() -> None:
         raise SmokeError("; ".join(failed))
 
 
-_LEGACY_MANYLINUX = {"manylinux2014": (2, 17), "manylinux2010": (2, 12), "manylinux1": (2, 5)}
-
-
-def wheel_glibc(tags: list[str]) -> tuple[int, int] | None:
-    """The glibc a wheel with these ``Tag:`` values needs: the lowest any of its platforms names.
-
-    ``(0, 0)`` for a wheel with no platform (``any``); None for a Linux wheel no manylinux tag
-    covers, which was built on this machine from an sdist.
-    """
-    floors: list[tuple[int, int]] = []
-    for tag in tags:
-        platform_tag = tag.rsplit("-", 1)[-1]
-        if platform_tag == "any":
-            return (0, 0)
-        found = re.fullmatch(r"manylinux_(\d+)_(\d+)_\w+", platform_tag)
-        if found is not None:
-            floors.append((int(found.group(1)), int(found.group(2))))
-        floors += [
-            v for name, v in _LEGACY_MANYLINUX.items() if platform_tag.startswith(name + "_")
-        ]
-    return min(floors) if floors else None
-
-
 def glibc_floor_for(extras: set[str], architecture: str) -> tuple[int, int] | None:
     """The published floor a machine installing ``extras`` is held to: the strictest of the stacks
     whose extras contain them (a subset installs no more than its stack). None when no stack
@@ -400,21 +384,87 @@ def glibc_floor_for(extras: set[str], architecture: str) -> tuple[int, int] | No
     return min(floors) if floors else None
 
 
-def check_runner_glibc(extras: set[str]) -> None:
-    """No freshly installed wheel needs a newer glibc than the runner requirements publish.
+def floor_platforms(extras: set[str]) -> list[str]:
+    """uv's ``--python-platform`` for every published glibc floor ``extras`` are held to."""
+    from strata_forge.compute import runner_requirements
 
-    The published floors come from the lockfile's wheels, but a run's machine installs without it,
-    so a new upstream wheel built for a newer glibc would reach a run unannounced. This job runs
-    on x86_64 only; the aarch64 floors are held by the lockfile test alone.
+    platforms: list[str] = []
+    for arch in runner_requirements().platform.architectures:
+        floor = glibc_floor_for(extras, arch)
+        if floor is not None:
+            platforms.append(f"{arch}-manylinux_{floor[0]}_{floor[1]}")
+    return platforms
+
+
+def floor_resolve_command(
+    uv: str, extras: set[str], python_platform: str, *, pyproject: Path, index: str
+) -> list[str]:
+    """A fresh, unlocked resolve of ``extras`` for ``python_platform``, binary wheels only.
+
+    It answers what a run's machine on that floor would face: the same specifiers, no lockfile,
+    no constraints, no user config, the public index, and no sdist (an sdist would need a
+    compiler, which the runner requirements do not publish). It resolves only: nothing is
+    downloaded beyond metadata and nothing is built or run.
+    """
+    from strata_forge.compute import runner_requirements
+
+    major, minor = runner_requirements().python.minimum
+    command = [uv, "pip", "compile", str(pyproject), "--no-config", "--default-index", index]
+    command += ["--python-version", f"{major}.{minor}", "--python-platform", python_platform]
+    command += ["--only-binary", ":all:", "--no-header", "--quiet"]
+    for extra in sorted(extras):
+        command += ["--extra", extra]
+    return command
+
+
+def resolve_on_floor(extras_arg: str, index: str = _DEFAULT_INDEX) -> int:
+    """Resolve the leg's extras on every published floor; 0 only when every resolve succeeds.
+
+    The published floors are derived from the lockfile, and reading an installed wheel's tags
+    measures the machine that installed it (an installer picks the most specific wheel the host
+    supports), not the oldest glibc the release can run on. So each floor is asked directly, for
+    both architectures, whatever this job runs on.
+    """
+    extras = selected_extras(extras_arg)
+    platforms = floor_platforms(extras)
+    if not platforms:
+        print(f"skip  resolve on the published glibc floor: no stack holds {extras_arg}")
+        return 0
+    uv = shutil.which("uv")
+    if uv is None:
+        print("FAIL  resolve on the published glibc floor: uv is not on PATH")
+        return 1
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    failures = 0
+    for python_platform in platforms:
+        name = f"{extras_arg} resolves with binary wheels on {python_platform}"
+        done = subprocess.run(  # noqa: S603 -- fixed argv, uv resolved from PATH, no shell
+            floor_resolve_command(uv, extras, python_platform, pyproject=pyproject, index=index),
+            check=False,
+            stdout=subprocess.DEVNULL,
+        )
+        if done.returncode == 0:
+            print(f"ok    {name}")
+        else:
+            failures += 1
+            print(f"FAIL  {name}")
+            annotate(
+                "error",
+                f"clean install: {name}",
+                "no binary-only resolution on the published floor; see uv's output above",
+            )
+    return 1 if failures else 0
+
+
+def check_installed_from_wheels() -> None:
+    """Every installed distribution came from a published wheel, none built on this machine.
+
+    A wheel built here from an sdist carries a bare ``linux_<arch>`` platform tag. The runner
+    requirements publish no compiler, so a fresh install that needed one is a contract break.
     """
     if not sys.platform.startswith("linux"):
-        msg = f"glibc applies to Linux only; this is {sys.platform}"
+        msg = f"a locally built wheel is told apart by its Linux tag only; this is {sys.platform}"
         raise SmokeSkipped(msg)
-    published = glibc_floor_for(extras, platform.machine())
-    if published is None:
-        msg = f"no published glibc floor for these extras on {platform.machine()}"
-        raise SmokeSkipped(msg)
-    over: list[str] = []
     built_here: list[str] = []
     for dist in importlib.metadata.distributions():
         wheel = dist.read_text("WHEEL")
@@ -423,18 +473,8 @@ def check_runner_glibc(extras: set[str]) -> None:
         tags = [
             line.split(":", 1)[1].strip() for line in wheel.splitlines() if line.startswith("Tag:")
         ]
-        need = wheel_glibc(tags)
-        name = f"{dist.metadata['Name']}=={dist.version}"
-        if need is None:
-            built_here.append(name)
-        elif need > published:
-            over.append(f"{name} needs glibc {need[0]}.{need[1]}")
-    if over:
-        msg = (
-            f"installed wheels need a newer glibc than the published {published[0]}.{published[1]}: "
-            f"{', '.join(sorted(over))}; update strata_forge/compute/requirements.py"
-        )
-        raise SmokeError(msg)
+        if any(tag.rsplit("-", 1)[-1].startswith("linux_") for tag in tags):
+            built_here.append(f"{dist.metadata['Name']}=={dist.version}")
     if built_here:
         msg = (
             f"built from source on this machine, which the runner requirements do not cover: "
@@ -1991,12 +2031,10 @@ def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
         checks.append(("classification point metrics and temperature", check_scoring))
     if extras & {"serving", "finetuning"}:
         checks.append(("torch is the published CUDA major", check_runner_cuda))
-    if glibc_floor_for(extras, "x86_64") is not None:
-
-        def glibc(extras: set[str] = extras) -> None:
-            check_runner_glibc(extras)
-
-        checks.append(("no installed wheel needs a newer glibc than published", glibc))
+    if floor_platforms(extras):
+        checks.append(
+            ("every installed distribution came from a wheel", check_installed_from_wheels)
+        )
     if "finetuning" in extras:
         for method, fmt, adapter in finetune_cases():
 
@@ -2087,6 +2125,11 @@ def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if args == [_PROBE_FLAG]:
         return probe_vllm()
+    if args[:1] == [_FLOOR_FLAG]:
+        if len(args) not in (2, 3):
+            print(f"usage: {_FLOOR_FLAG} EXTRAS [INDEX]", file=sys.stderr)
+            return 2
+        return resolve_on_floor(*args[1:])
     if args[:1] == [_OVERRIDE_FLAG]:
         if len(args) != 3:
             print(f"usage: {_OVERRIDE_FLAG} PATH TEXT", file=sys.stderr)

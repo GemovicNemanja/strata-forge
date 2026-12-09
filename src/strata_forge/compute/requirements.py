@@ -20,11 +20,11 @@ Where each value comes from:
   on Linux (the clean-install job and the SSH backend's POSIX scripts), so Linux is what is
   published.
 - **glibc.** For each stack and architecture, the highest of the lowest ``manylinux_2_X`` tag
-  each locked wheel in that stack's dependency closure offers. ``aarch64`` serving is higher than
-  ``x86_64`` because some of vLLM's own dependencies publish their ``aarch64`` wheels for a newer
-  glibc only. These are floors of the LOCKED, tested wheels: a run installs without the lockfile,
-  so the nightly clean install also checks the wheels a fresh install picks against them (on its
-  ``x86_64`` runner; ``aarch64`` is covered by the lockfile alone).
+  each locked wheel in that stack's dependency closure offers for CPython 3.14 (a free-threaded
+  ``cp314t`` wheel, or an ``abi3`` one built for a newer Python, does not count). These are floors
+  of the LOCKED, tested wheels. A run installs without the lockfile, so the nightly clean install
+  also resolves each stack's extras afresh, binary wheels only, for each published floor on both
+  architectures.
 - **CUDA and the NVIDIA driver.** The locked torch is a CUDA 13 build (its ``cuda-toolkit``
   dependency resolves ``nvidia-cuda-runtime`` 13.0), and the locked vLLM runs on that torch.
   NVIDIA's CUDA Toolkit release notes, Table 3 ("CUDA Toolkit and Minimum Required Driver Version
@@ -114,8 +114,8 @@ class GlibcFloor(BaseModel):
     architecture: Architecture
     minimum: tuple[int, int] = Field(
         description=(
-            "(major, minor) glibc floor of the locked, tested wheels; a fresh install can "
-            "resolve newer wheels, which the clean install checks on x86_64 only."
+            "(major, minor) glibc floor of the locked, tested wheels; the clean install also "
+            "checks that a fresh, binary-only resolve succeeds on it."
         )
     )
 

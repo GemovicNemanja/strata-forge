@@ -1855,7 +1855,7 @@ req.disk.free_bytes_minimum   # None: unknown, reason in req.disk.unknown_becaus
 |---|---|---|
 | `python` | 3.14, with pip, `venv` and `ensurepip` | `requires-python`; the runners install with `python -m pip`, a plugin run creates a venv with `python -I -m venv`; the host need not provide it (a control plane may install a standalone CPython, e.g. with uv) |
 | `platform` | Linux, `x86_64` / `aarch64` | the `manylinux` wheel tags of the locked torch and vLLM |
-| `stacks[].glibc` | serving 2.28 (`x86_64`) / 2.34 (`aarch64`); finetuning and cpu 2.28 | floors of the LOCKED, tested wheels: the highest of each locked wheel's lowest `manylinux_2_X` over the stack's closure on Linux |
+| `stacks[].glibc` | serving 2.28 (`x86_64`) / 2.34 (`aarch64`); finetuning and cpu 2.28 | floors of the LOCKED, tested wheels: the highest of each locked wheel's lowest `manylinux_2_X` for CPython 3.14 over the stack's closure on Linux |
 | `stacks[].tested_against` | torch 2.13.0, vLLM 0.27.1, bitsandbytes 0.50.2 | `uv.lock` |
 | `gpu.cuda_major` / `cuda_runtime` | 13 / 13.0.96 | torch's `cuda-toolkit` dependency in `uv.lock` |
 | `gpu.driver_minimum` | 580 | NVIDIA CUDA Toolkit release notes, Table 3 (minor version compatibility, CUDA 13.x), held in `CUDA_DRIVER_FLOOR` |
@@ -1882,9 +1882,14 @@ separator, a redirection, a newline, ``$(``, ``-c``), and the first argument of
 literals assigned to the name passed there in the same function), whatever it
 contains. A command assembled any other way is not seen. A run installs
 the engine WITHOUT the lockfile, so the nightly clean install also checks that
-a fresh torch is still a build of ``gpu.cuda_major`` and that no freshly
-installed wheel needs a newer glibc than the leg's stack publishes. That job
-runs on ``x86_64``; the ``aarch64`` floors are held by the lockfile test only.
+a fresh torch is still a build of ``gpu.cuda_major``, that every installed
+distribution came from a published wheel, and, as its own step
+(``smoke_clean_install.py --resolve-on-floor``), that each leg's extras resolve
+afresh with binary wheels only (``uv pip compile --only-binary :all:
+--python-platform <arch>-manylinux_<floor>``, no lockfile) on every published
+floor, ``x86_64`` and ``aarch64`` alike. It never reads the installed wheels'
+glibc tags: an installer picks the most specific wheel the host supports, so
+those measure the runner, not the floor.
 
 ## Backend protocol
 

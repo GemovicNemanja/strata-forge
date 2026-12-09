@@ -10,6 +10,7 @@ quietly select nothing to check.
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import os
 import re
 import sys
@@ -195,8 +196,8 @@ class TestPlan:
         for extras in ("scoring,storage,hf", "storage", "query,storage", "storage,hf"):
             assert check not in self._names(extras)
 
-    def test_every_run_leg_checks_glibc_and_all_does_not(self) -> None:
-        check = "no installed wheel needs a newer glibc than published"
+    def test_every_run_leg_checks_its_wheels_and_all_does_not(self) -> None:
+        check = "every installed distribution came from a wheel"
         for extras in ("serving,storage,hf", "finetuning,storage", "storage", "query,storage"):
             assert check in self._names(extras)
         assert check not in self._names("all")
@@ -210,23 +211,15 @@ class TestPlan:
         assert not any(name.startswith("finetune ") or "vllm" in name for name in names)
 
 
-class TestGlibc:
-    @pytest.mark.parametrize(
-        ("tags", "need"),
-        [
-            (["py3-none-any"], (0, 0)),
-            (["cp314-cp314-manylinux_2_28_x86_64"], (2, 28)),
-            (["cp314-cp314-manylinux_2_17_x86_64", "cp314-cp314-manylinux2014_x86_64"], (2, 17)),
-            (["cp38-abi3-manylinux_2_34_aarch64"], (2, 34)),
-            (["cp314-cp314-manylinux1_x86_64"], (2, 5)),
-            (["cp314-cp314-linux_x86_64"], None),
-        ],
-    )
-    def test_a_wheel_needs_the_lowest_glibc_its_tags_name(
-        self, tags: list[str], need: tuple[int, int] | None
-    ) -> None:
-        assert smoke.wheel_glibc(tags) == need
+def _which(name: str) -> str:
+    return f"/bin/{name}"
 
+
+def _no_which(name: str) -> None:
+    del name
+
+
+class TestGlibcFloor:
     def test_a_leg_is_held_to_its_strictest_containing_stack(self) -> None:
         assert smoke.glibc_floor_for({"serving", "storage", "hf"}, "aarch64") == (2, 34)
         # `storage` sits inside every stack, so the strictest (lowest) floor applies.
@@ -234,6 +227,93 @@ class TestGlibc:
         assert smoke.glibc_floor_for({"serving", "finetuning"}, "x86_64") is None
         assert smoke.glibc_floor_for({"storage"}, "riscv64") is None
 
+    def test_every_architecture_with_a_floor_is_resolved(self) -> None:
+        platforms = smoke.floor_platforms({"serving", "storage", "hf"})
+        assert [p.split("-")[0] for p in platforms] == ["x86_64", "aarch64"]
+        assert "aarch64-manylinux_2_34" in platforms
+        assert smoke.floor_platforms(smoke.selected_extras("all")) == []
+
+    def test_the_resolve_is_fresh_binary_only_and_for_the_floor(self) -> None:
+        command = smoke.floor_resolve_command(
+            "uv",
+            {"storage", "hf"},
+            "x86_64-manylinux_2_28",
+            pyproject=Path("/repo/pyproject.toml"),
+            index="https://pypi.org/simple",
+        )
+        assert command[:4] == ["uv", "pip", "compile", "/repo/pyproject.toml"]
+        pairs = dict(itertools.pairwise(command))
+        assert pairs["--python-platform"] == "x86_64-manylinux_2_28"
+        assert pairs["--python-version"] == "3.14"
+        assert pairs["--only-binary"] == ":all:"
+        assert pairs["--default-index"] == "https://pypi.org/simple"
+        assert "--no-config" in command
+        assert [command[i + 1] for i, a in enumerate(command) if a == "--extra"] == [
+            "hf",
+            "storage",
+        ]
+        # No lockfile and no constraints: what a run's machine resolves.
+        assert not any(
+            a.startswith(("--constraint", "-c", "--locked", "--frozen")) for a in command
+        )
+
+    def test_a_failed_resolve_fails_the_step(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        ran: list[list[str]] = []
+
+        class Done:
+            def __init__(self, returncode: int) -> None:
+                self.returncode = returncode
+
+        def run(argv: list[str], *, check: bool, stdout: int) -> Done:
+            ran.append(argv)
+            return Done(1 if "aarch64-manylinux_2_34" in argv else 0)
+
+        monkeypatch.setattr(smoke.shutil, "which", _which)
+        monkeypatch.setattr(smoke.subprocess, "run", run)
+        assert smoke.resolve_on_floor("serving,storage,hf") == 1
+        assert len(ran) == 2
+        out = capsys.readouterr().out
+        assert "ok    serving,storage,hf resolves with binary wheels on x86_64-manylinux_" in out
+        assert (
+            "FAIL  serving,storage,hf resolves with binary wheels on aarch64-manylinux_2_34" in out
+        )
+
+    def test_every_resolve_passing_passes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class Done:
+            returncode = 0
+
+        monkeypatch.setattr(smoke.shutil, "which", _which)
+
+        def run(argv: list[str], *, check: bool, stdout: int) -> Done:
+            return Done()
+
+        monkeypatch.setattr(smoke.subprocess, "run", run)
+        assert smoke.resolve_on_floor("storage") == 0
+
+    def test_the_all_leg_is_skipped_not_passed(self, capsys: pytest.CaptureFixture[str]) -> None:
+        assert smoke.resolve_on_floor("all") == 0
+        assert "skip  resolve on the published glibc floor" in capsys.readouterr().out
+
+    def test_no_uv_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(smoke.shutil, "which", _no_which)
+        assert smoke.resolve_on_floor("storage") == 1
+
+    def test_main_dispatches_the_flag(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen: list[tuple[str, ...]] = []
+
+        def resolve(*args: str) -> int:
+            seen.append(args)
+            return 0
+
+        monkeypatch.setattr(smoke, "resolve_on_floor", resolve)
+        assert smoke.main(["--resolve-on-floor", "storage"]) == 0
+        assert seen == [("storage",)]
+        assert smoke.main(["--resolve-on-floor"]) == 2
+
+
+class TestInstalledFromWheels:
     @staticmethod
     def _installed(monkeypatch: pytest.MonkeyPatch, *wheels: tuple[str, str]) -> None:
         class Dist:
@@ -246,41 +326,31 @@ class TestGlibc:
                 return self._wheel if filename == "WHEEL" else None
 
         monkeypatch.setattr(smoke.sys, "platform", "linux")
-        monkeypatch.setattr(smoke.platform, "machine", lambda: "x86_64")
         monkeypatch.setattr(
             smoke.importlib.metadata, "distributions", lambda: [Dist(n, t) for n, t in wheels]
         )
 
-    def test_wheels_within_the_floor_pass(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self._installed(
-            monkeypatch,
-            ("torch", "cp314-cp314-manylinux_2_28_x86_64"),
-            ("pydantic", "py3-none-any"),
-        )
-        smoke.check_runner_glibc({"serving", "storage", "hf"})
-
-    def test_a_wheel_above_the_floor_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self._installed(monkeypatch, ("newlib", "cp314-cp314-manylinux_2_34_x86_64"))
-        with pytest.raises(smoke.SmokeError, match=re.escape("newlib==1.0 needs glibc 2.34")):
-            smoke.check_runner_glibc({"serving", "storage", "hf"})
-
-    def test_off_linux_the_check_is_skipped(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(smoke.sys, "platform", "darwin")
-        with pytest.raises(smoke.SmokeSkipped, match="Linux only"):
-            smoke.check_runner_glibc({"storage"})
-
-    def test_an_architecture_with_no_floor_is_skipped(
+    def test_published_wheels_pass_whatever_glibc_they_name(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        self._installed(monkeypatch)
-        monkeypatch.setattr(smoke.platform, "machine", lambda: "riscv64")
-        with pytest.raises(smoke.SmokeSkipped, match="riscv64"):
-            smoke.check_runner_glibc({"storage"})
+        # The installer picks the most specific wheel the HOST supports, so a 2_34 tag here says
+        # nothing about the floor; only a locally built wheel is a finding.
+        self._installed(
+            monkeypatch,
+            ("cryptography", "cp311-abi3-manylinux_2_34_x86_64"),
+            ("pydantic", "py3-none-any"),
+        )
+        smoke.check_installed_from_wheels()
 
     def test_a_wheel_built_here_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self._installed(monkeypatch, ("native", "cp314-cp314-linux_x86_64"))
         with pytest.raises(smoke.SmokeError, match="built from source"):
-            smoke.check_runner_glibc({"storage"})
+            smoke.check_installed_from_wheels()
+
+    def test_off_linux_the_check_is_skipped(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(smoke.sys, "platform", "darwin")
+        with pytest.raises(smoke.SmokeSkipped, match="darwin"):
+            smoke.check_installed_from_wheels()
 
 
 def test_scoring_smoke_uses_analytic_reference_values() -> None:
