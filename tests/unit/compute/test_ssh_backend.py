@@ -1186,7 +1186,7 @@ class TestReadFile:
         fake_connection.queue(_FakeProcessResult(stdout='{"step": 1}\n'))
         out = await backend.read_file(job, "progress.jsonl")
         assert out == '{"step": 1}\n'
-        cmd = fake_connection.commands[-1]
+        cmd = _inner_script(fake_connection.commands[-1])
         assert cmd.startswith("head -c ")  # byte-capped read
         assert f"{job.metadata['remote_workdir']}/progress.jsonl" in cmd
 
@@ -1233,6 +1233,36 @@ class TestReadFile:
 # ---------------------------------------------------------------------------
 # cancel / cleanup
 # ---------------------------------------------------------------------------
+
+
+class TestEveryCommandIsBashOrSh:
+    """sshd hands each command to the account's LOGIN shell, which may be fish or tcsh and reject
+    the POSIX syntax the scripts use. So every command names its shell: bash, or POSIX sh for the
+    directory removal, with the script as one quoted argument the login shell never parses."""
+
+    async def test_a_whole_lifecycle_sends_only_bash_or_sh(
+        self, backend: SSHBackend, fake_connection: _FakeSSHConnection
+    ) -> None:
+        fake_connection.queue(
+            _FakeProcessResult(),
+            _FakeProcessResult(),
+            _FakeProcessResult(stdout="42\n"),
+        )
+        job = await backend.submit(Task(name="t", run="echo"))
+        await backend.status(job)
+        await backend.logs(job)
+        await backend.logs(job, tail=2)
+        await backend.read_file(job, "progress.jsonl")
+        await backend.read_file(job, "progress.jsonl", tail=3)
+        await backend.console(job)
+        await backend.cancel(job)
+        await backend.cleanup(job)
+        assert len(fake_connection.commands) >= 11
+        for command in fake_connection.commands:
+            parts = shlex.split(command)
+            assert parts[:2] in (["bash", "-c"], ["sh", "-c"]), command
+            if parts[0] == "bash":
+                assert len(parts) == 3, command
 
 
 class TestCancelCleanup:

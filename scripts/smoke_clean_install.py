@@ -32,6 +32,8 @@ It constructs, offline, everything a run constructs before it loads weights:
   timings parquet;
 - a dataset save's locked-down DuckDB: one view over a local Parquet file, a read outside the
   allowed paths refused by the engine, and the query written as Hub-named shards and read back;
+- on a CUDA stack, that torch is a build of the CUDA major ``runner_requirements()`` publishes
+  (the NVIDIA driver floor follows it);
 - every top-level module import and the CLI's ``--help``.
 
 Usage::
@@ -40,6 +42,12 @@ Usage::
 
 The argument is the extras string the venv was installed with; it selects which checks apply.
 Exits non-zero when any check fails, after running all of them.
+
+``--resolve-on-floor EXTRAS [INDEX]`` resolves the extras afresh, without the lockfile, for every
+glibc floor ``runner_requirements()`` publishes for their stack (``x86_64`` and ``aarch64`` alike,
+whatever this job runs on): once as an installer would and once with binary wheels only (an sdist
+would need a compiler). It exits non-zero when either fails or the two pin different versions. It
+runs as its own workflow step: it reaches the package index, which the checks above never do.
 
 ``--write-override PATH TEXT`` validates the drill's override requirements and writes them to
 ``PATH``, one per line; it needs only the standard library, so it runs before the install.
@@ -69,6 +77,7 @@ import json
 import pkgutil
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -132,6 +141,12 @@ _OVERRIDE_TOKEN = re.compile(
 )
 
 _OVERRIDE_FLAG = "--write-override"
+_FLOOR_FLAG = "--resolve-on-floor"
+_DEFAULT_INDEX = "https://pypi.org/simple"
+
+
+class SmokeSkipped(Exception):  # noqa: N818 -- an outcome, not an error
+    """A check that cannot judge this machine; reported as skipped, never as passed."""
 
 
 class SmokeError(RuntimeError):
@@ -350,6 +365,172 @@ def check_module_imports() -> None:
             failed.append(f"{name}: {type(exc).__name__}: {exc}")
     if failed:
         raise SmokeError("; ".join(failed))
+
+
+def glibc_floor_for(extras: set[str], architecture: str) -> tuple[int, int] | None:
+    """The published floor a machine installing ``extras`` is held to: the strictest of the stacks
+    whose extras contain them (a subset installs no more than its stack). None when no stack
+    contains them (``all`` is no run's install) or the architecture has no published floor."""
+    from strata_forge.compute import runner_requirements
+
+    floors = [
+        floor.minimum
+        for stack in runner_requirements().stacks
+        if extras <= set(stack.extras)
+        for floor in stack.glibc
+        if floor.architecture == architecture
+    ]
+    return min(floors) if floors else None
+
+
+def floor_platforms(extras: set[str]) -> list[str]:
+    """uv's ``--python-platform`` for every published glibc floor ``extras`` are held to."""
+    from strata_forge.compute import runner_requirements
+
+    platforms: list[str] = []
+    for arch in runner_requirements().platform.architectures:
+        floor = glibc_floor_for(extras, arch)
+        if floor is not None:
+            platforms.append(f"{arch}-manylinux_{floor[0]}_{floor[1]}")
+    return platforms
+
+
+def floor_resolve_command(
+    uv: str,
+    extras: set[str],
+    python_platform: str,
+    *,
+    pyproject: Path,
+    index: str,
+    binary_only: bool = True,
+) -> list[str]:
+    """A fresh, unlocked resolve of ``extras`` for ``python_platform``.
+
+    It answers what a run's machine on that floor would face: the same specifiers, no lockfile,
+    no constraints, no user config, the public index. ``binary_only`` admits wheels alone (an
+    sdist would need a compiler, which the runner requirements do not publish); without it the
+    resolve is the one an installer makes, which may pick a newer version's sdist. It prints the
+    pins and installs nothing.
+    """
+    from strata_forge.compute import runner_requirements
+
+    major, minor = runner_requirements().python.minimum
+    command = [uv, "pip", "compile", str(pyproject), "--no-config", "--default-index", index]
+    command += ["--python-version", f"{major}.{minor}", "--python-platform", python_platform]
+    if binary_only:
+        command += ["--only-binary", ":all:"]
+    command += ["--no-header", "--no-annotate", "--quiet"]
+    for extra in sorted(extras):
+        command += ["--extra", extra]
+    return command
+
+
+def resolved_pins(text: str) -> dict[str, str]:
+    """``name==version`` lines of a compile's output, by normalised name."""
+    pins: dict[str, str] = {}
+    for line in text.splitlines():
+        requirement = line.split("#", 1)[0].strip()
+        if "==" not in requirement:
+            continue
+        name, version = requirement.split("==", 1)
+        pins[re.sub(r"[-_.]+", "-", name.split("[", 1)[0].strip()).lower()] = version.strip()
+    return pins
+
+
+def pin_differences(installer: dict[str, str], binary: dict[str, str]) -> list[str]:
+    """Each package the binary-only resolve settles differently from the installer's, named."""
+    return [
+        f"{name} {installer.get(name, 'absent')} -> {binary.get(name, 'absent')}"
+        for name in sorted(installer.keys() | binary.keys())
+        if installer.get(name) != binary.get(name)
+    ]
+
+
+def resolve_on_floor(extras_arg: str, index: str = _DEFAULT_INDEX) -> int:
+    """Resolve the leg's extras on every published floor; 0 only when every check passes.
+
+    The published floors are derived from the lockfile, and reading an installed wheel's tags
+    measures the machine that installed it (an installer picks the most specific wheel the host
+    supports), not the oldest glibc the release can run on. So each floor is asked directly, for
+    both architectures, whatever this job runs on, twice: as an installer resolves (sdists
+    allowed) and with binary wheels only. A binary-only resolve can backtrack to an older version
+    that has a wheel where an installer would take the newest version's sdist and compile it, so
+    the two must pin the same versions.
+    """
+    extras = selected_extras(extras_arg)
+    platforms = floor_platforms(extras)
+    if not platforms:
+        print(f"skip  resolve on the published glibc floor: no stack holds {extras_arg}")
+        return 0
+    uv = shutil.which("uv")
+    if uv is None:
+        print("FAIL  resolve on the published glibc floor: uv is not on PATH")
+        return 1
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    failures = 0
+    for python_platform in platforms:
+        name = f"{extras_arg} resolves with binary wheels on {python_platform}"
+        outputs: list[str | None] = []
+        for binary_only in (False, True):
+            done = subprocess.run(  # noqa: S603 -- fixed argv, uv resolved from PATH, no shell
+                floor_resolve_command(
+                    uv,
+                    extras,
+                    python_platform,
+                    pyproject=pyproject,
+                    index=index,
+                    binary_only=binary_only,
+                ),
+                check=False,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            outputs.append(done.stdout if done.returncode == 0 else None)
+        installer, binary = outputs
+        if installer is None or binary is None:
+            which = "an installer's" if installer is None else "a binary-only"
+            reason = f"{which} resolution failed on the published floor; see uv's output above"
+        else:
+            changed = pin_differences(resolved_pins(installer), resolved_pins(binary))
+            reason = (
+                "binary wheels only settles differently from an installer, which would build "
+                f"from source: {'; '.join(changed)}"
+                if changed
+                else ""
+            )
+        if not reason:
+            print(f"ok    {name}")
+            continue
+        failures += 1
+        print(f"FAIL  {name}: {reason}")
+        annotate("error", f"clean install: {name}", reason)
+    return 1 if failures else 0
+
+
+def check_runner_cuda() -> None:
+    """A fresh torch is a build of the CUDA major the runner requirements publish.
+
+    The requirements are derived from the lockfile, but a run's machine installs without it, so a
+    torch release on a new CUDA major (a new NVIDIA driver floor) would reach a run unannounced.
+    """
+    import torch
+
+    from strata_forge.compute import runner_requirements
+
+    built = torch.version.cuda
+    if sys.platform.startswith("linux") and not built:
+        msg = f"torch {torch.__version__} on Linux is not a CUDA build"
+        raise SmokeError(msg)
+    if not built:
+        msg = f"torch {torch.__version__} on {sys.platform} is not a CUDA build"
+        raise SmokeSkipped(msg)
+    expected = runner_requirements().gpu.cuda_major
+    if built and int(built.split(".")[0]) != expected:
+        msg = (
+            f"torch {torch.__version__} is built for CUDA {built}, but the runner requirements "
+            f"publish CUDA {expected}: update strata_forge/compute/requirements.py"
+        )
+        raise SmokeError(msg)
 
 
 def check_scoring() -> None:
@@ -1872,6 +2053,8 @@ def plan(extras: set[str]) -> list[tuple[str, Callable[[], None]]]:
     ]
     if "scoring" in extras:
         checks.append(("classification point metrics and temperature", check_scoring))
+    if extras & {"serving", "finetuning"}:
+        checks.append(("torch is the published CUDA major", check_runner_cuda))
     if "finetuning" in extras:
         for method, fmt, adapter in finetune_cases():
 
@@ -1934,11 +2117,15 @@ def run_checks(checks: list[tuple[str, Callable[[], None]]]) -> int:
     stray ``sys.exit(0)`` would end the run green with the remaining checks never run.
     """
     failures = 0
+    skipped = 0
     executed = 0
     for name, check in checks:
         executed += 1
         try:
             check()
+        except SmokeSkipped as exc:
+            skipped += 1
+            print(f"skip  {name}: {exc}")
         except (Exception, SystemExit) as exc:
             failures += 1
             print(f"FAIL  {name}")
@@ -1949,7 +2136,8 @@ def run_checks(checks: list[tuple[str, Callable[[], None]]]) -> int:
     if not checks or executed != len(checks):
         annotate("error", "clean install", f"ran {executed} of {len(checks)} checks")
         return 1
-    print(f"{failures} of {executed} failed" if failures else f"all {executed} checks passed")
+    passed = executed - failures - skipped
+    print(f"{passed} passed, {failures} failed, {skipped} skipped of {executed}")
     return 1 if failures else 0
 
 
@@ -1957,6 +2145,11 @@ def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if args == [_PROBE_FLAG]:
         return probe_vllm()
+    if args[:1] == [_FLOOR_FLAG]:
+        if len(args) not in (2, 3):
+            print(f"usage: {_FLOOR_FLAG} EXTRAS [INDEX]", file=sys.stderr)
+            return 2
+        return resolve_on_floor(*args[1:])
     if args[:1] == [_OVERRIDE_FLAG]:
         if len(args) != 3:
             print(f"usage: {_OVERRIDE_FLAG} PATH TEXT", file=sys.stderr)

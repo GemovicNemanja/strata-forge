@@ -27,7 +27,7 @@ import contextlib
 import shlex
 import uuid
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -43,7 +43,31 @@ from strata_forge.compute.backends.base import (
 from strata_forge.compute.job import ConsoleChunk, Job, JobStatus
 from strata_forge.compute.task import SECRETS_FILE_NAME, Task, render_secrets_payload
 
-__all__ = ["SSHBackend"]
+__all__ = ["REMOTE_COMMANDS", "SSHBackend"]
+
+#: Every program, other than shell builtins, that the scripts this backend runs on the remote host
+#: invoke. They are the backend's prerequisites on that host, published as the SSH tools of
+#: :func:`strata_forge.compute.runner_requirements`; a test holds the scripts to this list and the
+#: list to the published one, so a script that starts using another program fails until both say so.
+REMOTE_COMMANDS: Final[tuple[str, ...]] = (
+    "base64",
+    "bash",
+    "cat",
+    "chmod",
+    "find",
+    "head",
+    "mkdir",
+    "nohup",
+    "ps",
+    "rm",
+    "seq",
+    "sh",
+    "sleep",
+    "tail",
+    "touch",
+    "tr",
+    "wc",
+)
 
 
 _PID_FILE = "forge.pid"
@@ -554,7 +578,7 @@ class SSHBackend:
             f"{{ test -f {shlex.quote(workdir)}/{_EXIT_FILE} "
             f"&& cat {shlex.quote(workdir)}/{_EXIT_FILE}; }} || echo MISSING"
         )
-        _exit, stdout, _stderr = await self._run_remote(probe_cmd)
+        _exit, stdout, _stderr = await self._run_remote(_bash(probe_cmd))
         text = stdout.strip()
         submitted_at_raw = job.metadata.get("submitted_at")
         started_at: datetime | None = None
@@ -630,7 +654,7 @@ class SSHBackend:
                 f"tail -n {tail} {shlex.quote(workdir)}/{_STDERR_FILE} "
                 f"2>/dev/null"
             )
-        _exit, stdout, _stderr = await self._run_remote(cmd)
+        _exit, stdout, _stderr = await self._run_remote(_bash(cmd))
         return stdout
 
     async def read_file(self, job: Job, path: str, *, tail: int | None = None) -> str:
@@ -649,7 +673,7 @@ class SSHBackend:
             cmd = f"head -c {MAX_READ_FILE_BYTES} {target} 2>/dev/null"
         else:
             cmd = f"tail -n {tail} {target} 2>/dev/null | head -c {MAX_READ_FILE_BYTES}"
-        _exit, stdout, _stderr = await self._run_remote(cmd)
+        _exit, stdout, _stderr = await self._run_remote(_bash(cmd))
         return stdout
 
     async def console(
@@ -668,7 +692,7 @@ class SSHBackend:
         unread = ConsoleChunk(stdout_offset=out_off, stderr_offset=err_off)
 
         raw = await self._run_remote_bounded(
-            _console_command(workdir, out_off, err_off, budget),
+            _bash(_console_command(workdir, out_off, err_off, budget)),
             _reply_limit(budget),
             _console_complete,
         )
@@ -722,7 +746,7 @@ class SSHBackend:
             f"rm -f {shlex.quote(_not_an_option(workdir))}/{SECRETS_FILE_NAME}; "
             "true"
         )
-        await self._run_remote(cmd)
+        await self._run_remote(_bash(cmd))
 
     async def cleanup(self, job: Job) -> None:
         """Remove the job's workdir and confirm it is gone; raise :class:`CleanupError` if not.
@@ -786,6 +810,18 @@ _REMOVE_DIR_SCRIPT = (
     'if cd -P "$d" >/dev/null 2>&1; then test ! -e "./$b" && test ! -L "./$b"; exit; fi; '
     '[ "$d" != "$p" ] || exit 1; p=$d; done'
 )
+
+
+def _bash(script: str) -> str:
+    """``script`` run by bash rather than by the login shell sshd hands the command to.
+
+    That shell is whatever the account has: fish and tcsh reject the POSIX syntax these scripts
+    use (``for ... do ... done``, ``$((...))``, ``${o:-0}``, ``2>/dev/null``), and a status, log,
+    console or cancel command that fails there leaves a job unobservable or unstoppable. bash is
+    already required (every job runs as ``bash wrapper.sh``), so naming it adds no prerequisite.
+    The script travels as ONE quoted argument, so the login shell parses nothing of it.
+    """
+    return f"bash -c {shlex.quote(script)}"
 
 
 def _remove_dir_command(root: str, name: str) -> str:

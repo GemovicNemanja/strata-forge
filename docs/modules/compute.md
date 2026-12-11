@@ -47,6 +47,7 @@ Source: [`src/strata_forge/compute/`](../../src/strata_forge/compute/).
 - [Job lifecycle](#job-lifecycle)
   - [Evaluation runner](#evaluation-runner)
   - [The runner contract](#the-runner-contract)
+  - [Runner requirements](#runner-requirements)
 - [Backend protocol](#backend-protocol)
   - [Cleanup is verified](#cleanup-is-verified)
 - [LocalBackend](#localbackend)
@@ -1831,6 +1832,71 @@ older copy no longer satisfies the requirement) or, for a git ref, to
 exactly that commit, and force a reinstall only when the machine's recorded
 commit differs.
 
+### Runner requirements
+
+The runner contract above is what an orchestrator does; ``runner_requirements()``
+is what a MACHINE needs. It returns one frozen, versioned
+``RunnerRequirements`` (``RUNNER_REQUIREMENTS``; shape version
+``RUNNER_REQUIREMENTS_VERSION``) that a control plane reads from the release it
+installs, to check a compute target and to word what it lacks, instead of
+keeping its own copy:
+
+```python
+from strata_forge.compute import runner_requirements
+
+req = runner_requirements()
+req.python.minimum            # (3, 14), from requires-python
+req.gpu.driver_minimum        # 580: NVIDIA driver branch for the locked CUDA 13 torch
+req.stack("serving").glibc    # per-architecture glibc floors of vLLM's locked wheels
+req.disk.free_bytes_minimum   # None: unknown, reason in req.disk.unknown_because
+```
+
+| Field | Value | Source |
+|---|---|---|
+| `python` | 3.14, with pip, `venv` and `ensurepip` | `requires-python`; the runners install with `python -m pip`, a plugin run creates a venv with `python -I -m venv`; the host need not provide it (a control plane may install a standalone CPython, e.g. with uv) |
+| `platform` | Linux, `x86_64` / `aarch64` | the `manylinux` wheel tags of the locked torch and vLLM |
+| `stacks[].glibc` | serving 2.31 (`x86_64`: llguidance, which vLLM requires, ships only `manylinux_2_31` for CPython 3.14) / 2.34 (`aarch64`: tilelang, z3-solver, pynvvideocodec); finetuning and cpu 2.28 | floors of the LOCKED, tested wheels: the highest of each locked wheel's lowest `manylinux_2_X` for CPython 3.14 over the stack's closure on Linux |
+| `stacks[].tested_against` | torch 2.13.0, vLLM 0.27.1, bitsandbytes 0.50.2 | `uv.lock` |
+| `gpu.cuda_major` / `cuda_runtime` | 13 / 13.0.96 | torch's `cuda-toolkit` dependency in `uv.lock` |
+| `gpu.driver_minimum` | 580 | NVIDIA CUDA Toolkit release notes, Table 3 (minor version compatibility, CUDA 13.x), held in `CUDA_DRIVER_FLOOR` |
+| `gpu.compute_capability_minimum` | unknown | set by the torch and vLLM build configuration, which no metadata records |
+| `disk.free_bytes_minimum` | unknown | the engine declares and checks no floor; the model cache depends on the model |
+| `tools` | `scope="ssh_backend"`, required: exactly `backends.ssh.REMOTE_COMMANDS` (`bash`, `sh` and a POSIX userland); `runners`: `nvidia-smi`; `plugin_runs`: `git`, `bwrap`, `sudo` (passwordless, for `bwrap`, `kill` and `rm`), `setpriv`, `kill` (all optional) | the SSH backend's scripts, every `shutil.which` and every `sudo -n` program in the source |
+
+Three stacks group the runners by what they install: ``serving``
+(``serving,scoring,storage,hf``: batch inference, graded evaluation,
+benchmark, a generating recipe), ``finetuning`` (``finetuning,storage``) and
+``cpu`` (``query,scoring,storage,hf``: evaluation, recipe, dataset save, hub
+push, plugin). Every extras string in the clean-install matrix sits inside one
+of them.
+
+``tests/unit/compute/test_requirements.py`` re-derives every value from
+``pyproject.toml``, ``uv.lock`` and the source, so a re-lock that moves torch to
+another CUDA major, a wheel that needs a newer glibc, a new ``shutil.which`` or
+``sudo -n`` program, or a program the SSH backend's remote scripts start that
+``REMOTE_COMMANDS`` does not list fails until the contract is updated. The
+scripts are read from ``ssh.py`` and ``base.py``'s string literals, never
+comments, docstrings or error messages: a literal with shell syntax (a
+separator, a redirection, a newline, ``$(``, ``-c``), and the first argument of
+``_run_remote`` / ``_run_remote_bounded`` / ``_bash`` (a literal, or the
+literals assigned to the name passed there in the same function), whatever it
+contains. A command assembled any other way is not seen. A run installs
+the engine WITHOUT the lockfile, so the nightly clean install also checks that
+a fresh torch is still a build of ``gpu.cuda_major`` (a fresh resolve picks
+newer releases than the lock, e.g. vLLM 0.33.0 / torch 2.14.0 against the
+locked 0.27.1 / 2.13.0, still CUDA 13 builds) and, as its own step
+(``smoke_clean_install.py --resolve-on-floor``), that each leg's extras resolve
+afresh with binary wheels only (``uv pip compile --only-binary :all:
+--python-platform <arch>-manylinux_<floor>``, no lockfile) on every published
+floor, ``x86_64`` and ``aarch64`` alike, and that this pins the same versions as
+the same resolve with sdists allowed. A binary-only resolve can backtrack to an
+older version that has a wheel where an installer would take the newest
+version's sdist and compile it; the check names any package the two settle
+differently, so binary-only also means no compiler is needed. It never reads the installed wheels' tags: an installer picks the most
+specific wheel the host supports, so those measure the runner, not the floor,
+and a wheel's own ``WHEEL`` file may name a bare ``linux_x86_64`` platform even
+when it was published as ``manylinux`` (vLLM's does).
+
 ## Backend protocol
 
 ```python
@@ -2081,6 +2147,13 @@ launches it under ``nohup``, capturing the PID and exit code in
 files. ``status`` probes ``kill -0`` for liveness, then falls back
 to the exit-code file. ``cancel`` sends SIGTERM to the job's process
 group, gives it up to 10 s, then SIGKILL.
+
+Every command names its shell: ``bash -c`` with the script as one quoted
+argument (launch, workdir, private writes, status, logs, ``read_file``,
+console and cancel), or POSIX ``sh -c`` for the directory removal. sshd
+hands each command to the account's login shell, and a fish or tcsh login
+shell would reject the POSIX syntax the scripts use; quoted this way the
+login shell parses nothing but ``bash``/``sh``, ``-c`` and one argument.
 
 The workdir is made by one ``bash -c`` step under ``umask 077``: the
 remote root must be a directory owned by the login user and is
