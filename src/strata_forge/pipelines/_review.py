@@ -1,19 +1,28 @@
 """Which cases of an evaluation report a person should review, and the report block naming them.
 
 A case is TO REVIEW when the candidate is wrong where a baseline was right (a regression), or
-when a grader rationale marks it for review. Being unscored is not a reason: a case no system
-could be read on is never listed for that alone. What counts as right is each runner's own rule
-(:mod:`strata_forge.pipelines.eval_runner` for gold labels, the criteria's pass rules in
-:mod:`strata_forge.pipelines.grade_runner`); this module only records the cases and bounds the
-list.
+when the grader marked the CANDIDATE's answer for review. A mark on a baseline's answer is
+recorded beside that rationale and puts no case in the queue. Being unscored is not a reason: a
+case no system could be read on is never listed for that alone. What counts as right is each
+runner's own rule (:mod:`strata_forge.pipelines.eval_runner` for gold labels, the criteria's pass
+rules in :mod:`strata_forge.pipelines.grade_runner`); this module only records the cases and
+bounds the list.
 
 The block (``review`` in ``metrics.json``) names cases by id only, never by text, in gold row
-order. It lists at most :data:`REVIEW_MAX_CASES` cases and at most :data:`REVIEW_MAX_BYTES` of
-them as the report writes them, so a report with many regressions stays far below what a reader
-of ``metrics.json`` accepts; ``count`` and ``reasons`` always cover every case, ``truncated``
-says when the list stops short, and the items file's ``to_review`` column marks every case.
-Reading the block changes no metric: it is derived from the same predictions and grades after
-the scores are computed.
+order. ``count`` and ``reasons`` always cover every case; the listed ``cases`` are bounded three
+ways, and ``unlisted`` / ``truncated`` say when the list falls short:
+
+- at most :data:`REVIEW_MAX_CASES` cases;
+- at most ``max_bytes`` of them as the report writes them: :data:`REVIEW_MAX_BYTES`, or less when
+  the rest of the report leaves less room under :data:`REPORT_READ_MAX` (what strata-server reads
+  of a ``metrics.json``), so the block never makes a readable report unreadable; with no room it
+  lists nothing. For short ids the byte cap binds well before the case cap;
+- an id longer than :data:`REVIEW_MAX_ID_CHARS` is never listed (an id column holding text would
+  otherwise copy it into a file read without the row-level checks), only counted.
+
+The items file's ``to_review`` column marks every case, listed or not. The block changes no
+metric: it is derived from the same predictions and grades after the scores are computed. A
+report without a ``review`` block predates it: a reader treats it as not computed, never as zero.
 """
 
 from __future__ import annotations
@@ -27,20 +36,31 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 __all__ = [
+    "REPORT_READ_MAX",
     "REVIEW_MAX_BYTES",
     "REVIEW_MAX_CASES",
+    "REVIEW_MAX_ID_CHARS",
     "REVIEW_RULE",
     "CaseReview",
     "Regression",
     "review_block",
+    "review_budget",
 ]
 
-#: Names the rule the block applies: regressions against a baseline, or a grader's mark.
+#: Versions the block and the rule it applies: regressions against a baseline, or a grader's
+#: mark on the candidate's answer.
 REVIEW_RULE = "strata.eval.review/v1"
 REVIEW_MAX_CASES = 10_000
 REVIEW_MAX_BYTES = 1024 * 1024
-#: The report is written with a two-space indent; a listed case sits three levels deep.
+REVIEW_MAX_ID_CHARS = 128
+#: The most of a ``metrics.json`` strata-server reads; a larger report is not judged at all.
+REPORT_READ_MAX = 4 * 1024 * 1024
+#: Room kept under :data:`REPORT_READ_MAX` for the block's own keys and the report's growth.
+_REPORT_MARGIN = 64 * 1024
+#: The report is written with a two-space indent; a listed case sits three levels deep, inside
+#: the list's own ``[`` and indented ``]``.
 _CASE_INDENT = 6
+_LIST_BRACKETS = len("[\n") + len("\n    ]")
 
 type ReviewReason = Literal["regression", "grader_flagged"]
 
@@ -58,7 +78,7 @@ class Regression(BaseModel):
 
 
 class CaseReview(BaseModel):
-    """One case to review: its id, the baselines it regressed against and who flagged it."""
+    """One case to review: its id, the baselines it regressed against and the grader's mark."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -66,32 +86,25 @@ class CaseReview(BaseModel):
     row: int
     item_id: str
     regressions: tuple[Regression, ...] = ()
-    #: The systems whose graded rationale marked the case for review.
-    flagged_by: tuple[str, ...] = ()
+    #: Whether the grader marked the candidate's answer for review.
+    flagged: bool = False
 
     def reasons(self) -> list[ReviewReason]:
         out: list[ReviewReason] = []
         if self.regressions:
             out.append("regression")
-        if self.flagged_by:
+        if self.flagged:
             out.append("grader_flagged")
         return out
 
-    def entry(self, *, graded: bool) -> dict[str, Any]:
+    def entry(self) -> dict[str, Any]:
         regressions: list[dict[str, Any]] = []
         for regression in self.regressions:
             item: dict[str, Any] = {"baseline": regression.baseline}
             if regression.criteria is not None:
                 item["criteria"] = list(regression.criteria)
             regressions.append(item)
-        out: dict[str, Any] = {
-            "item_id": self.item_id,
-            "reasons": list(self.reasons()),
-            "regressions": regressions,
-        }
-        if graded:
-            out["flagged_by"] = list(self.flagged_by)
-        return out
+        return {"item_id": self.item_id, "reasons": self.reasons(), "regressions": regressions}
 
 
 def _written_size(entry: dict[str, Any]) -> int:
@@ -100,35 +113,49 @@ def _written_size(entry: dict[str, Any]) -> int:
     return len(text) + _CASE_INDENT * (text.count("\n") + 1) + 2
 
 
+def review_budget(report: dict[str, Any]) -> int:
+    """The bytes the listed cases may take in ``report``, written without its ``review`` block:
+    :data:`REVIEW_MAX_BYTES`, or what is left under :data:`REPORT_READ_MAX` after the report and a
+    margin, never below 0."""
+    written = len(json.dumps(report, indent=2, sort_keys=True)) + 1
+    return max(0, min(REVIEW_MAX_BYTES, REPORT_READ_MAX - _REPORT_MARGIN - written))
+
+
 def review_block(
-    cases: Sequence[CaseReview], *, grader_flags: bool | None = None
+    cases: Sequence[CaseReview], *, grader_flags: bool | None = None, max_bytes: int
 ) -> dict[str, Any]:
     """The report's ``review`` block over every case to review, listed up to the bounds.
 
     ``grader_flags`` is None for a gold-label report (there is no grader), False for a graded
-    report whose rubric asks the judge for no review mark (``grader_flagged`` is then null: not
-    asked, which is not zero) and True when it does."""
-    to_review = [case for case in cases if case.regressions or case.flagged_by]
+    report whose rubric asks the judge for no mark (``grader_flagged`` is then null: not asked,
+    which is not zero) and True when it does. ``max_bytes`` comes from :func:`review_budget`."""
+    to_review = [case for case in cases if case.regressions or case.flagged]
     reasons: dict[str, int | None] = {
         "regression": sum(1 for case in to_review if case.regressions)
     }
     if grader_flags is not None:
         reasons["grader_flagged"] = (
-            sum(1 for case in to_review if case.flagged_by) if grader_flags else None
+            sum(1 for case in to_review if case.flagged) if grader_flags else None
         )
     listed: list[dict[str, Any]] = []
-    size = 0
-    for case in to_review[:REVIEW_MAX_CASES]:
-        entry = case.entry(graded=grader_flags is not None)
+    size = _LIST_BRACKETS
+    for case in to_review:
+        if len(case.item_id) > REVIEW_MAX_ID_CHARS:
+            continue
+        entry = case.entry()
         size += _written_size(entry)
-        if size > REVIEW_MAX_BYTES:
+        if len(listed) == REVIEW_MAX_CASES or size > max_bytes:
             break
         listed.append(entry)
+    unlisted = len(to_review) - len(listed)
     return {
         "rule": REVIEW_RULE,
         "count": len(to_review),
         "reasons": reasons,
         "cases": listed,
-        "truncated": len(listed) < len(to_review),
+        "unlisted": unlisted,
+        "truncated": unlisted > 0,
         "max_cases": REVIEW_MAX_CASES,
+        "max_bytes": max_bytes,
+        "max_id_chars": REVIEW_MAX_ID_CHARS,
     }

@@ -13,7 +13,7 @@ from strata_forge.pipelines._grading import (
     rubric_digest,
     rubric_schema,
 )
-from strata_forge.pipelines._guided import OutputValidator, schema_problem
+from strata_forge.pipelines._guided import OutputValidator, schema_digest, schema_problem
 
 _TEMPLATE = "Question: {question}\nAnswer: {output}\nScore it on:\n{criteria}"
 
@@ -171,13 +171,14 @@ _REVIEW = "Mark it when the answer quotes a refund amount the policy does not st
 def test_a_rubric_without_a_review_instruction_is_unchanged() -> None:
     rubric = _rubric()
     assert rubric.review_instruction is None
-    dumped = rubric.model_dump(mode="json")
-    assert "review_instruction" not in dumped
-    # The digest is the one the rubric always had: its canonical JSON, with no new key in it.
-    import hashlib
-
-    canonical = json.dumps(dumped, sort_keys=True, separators=(",", ":"))
-    assert rubric_digest(rubric) == hashlib.sha256(canonical.encode()).hexdigest()
+    assert "review_instruction" not in rubric.model_dump(mode="json")
+    # The digests this rubric had before the field existed, computed on the code without it.
+    assert rubric_digest(rubric) == (
+        "a9f88f0217366814ae28741f4d2fed60a6d49ecead1cb806ead0c1222cedacf3"
+    )
+    assert schema_digest(rubric_schema(rubric)) == (
+        "656b87656451478c5194a189fa23dfafde4d62d3e01dc4e1157353b84afcff65"
+    )
     assert rubric_schema(rubric)["required"] == ["rationale", "scores"]
     grade = parse_grade(
         json.dumps({"rationale": "ok", "scores": {"policy": True, "helpfulness": 4}}), rubric
@@ -232,8 +233,13 @@ def test_parse_grade_reads_the_mark_only_when_the_rubric_asks_for_it() -> None:
     assert parse_grade(reply, _rubric()) is None
 
 
-def test_a_review_instruction_is_bounded_text() -> None:
-    with pytest.raises(ValidationError):
-        _rubric(review_instruction="")
-    with pytest.raises(ValidationError):
-        _rubric(review_instruction="x" * 2001)
+@pytest.mark.parametrize(
+    ("value", "kind"), [("", "string_too_short"), ("x" * 2001, "string_too_long")]
+)
+def test_a_review_instruction_is_bounded_text(value: str, kind: str) -> None:
+    with pytest.raises(ValidationError) as caught:
+        _rubric(review_instruction=value)
+    assert [(e["type"], e["loc"]) for e in caught.value.errors()] == [
+        (kind, ("review_instruction",))
+    ]
+    assert _rubric(review_instruction="x" * 2000).review_instruction == "x" * 2000

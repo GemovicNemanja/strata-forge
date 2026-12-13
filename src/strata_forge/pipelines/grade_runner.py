@@ -27,9 +27,15 @@ adds the judge's agreement with those gold scores
 
 The report's ``review`` block names the cases a person should review
 (:mod:`strata_forge.pipelines._review`): a case where, on a criterion with a pass rule, a baseline
-passed and the candidate failed, both graded; or one whose graded rationale the judge marked for
-review, when the rubric asks for that mark (``review_instruction``). An unscored case is never
-listed for being unscored. The mark only selects cases; no aggregate reads it.
+passed and the candidate failed, both graded; or one where the judge marked the CANDIDATE's graded
+answer for review. A baseline's mark is kept beside its rationale and queues nothing. An unscored
+case is never listed for being unscored. No aggregate reads a mark.
+
+Asking for the mark (``review_instruction``) is not free. The judge's prompt (the ``{criteria}``
+text) and answer schema change, and with them the rubric's digest, so scores can move against
+the same rubric without it. A reply without the mark is ``judge_invalid`` for that (case,
+system): it is unscored, leaves the reads' coverage, and can turn a coverage gate to unresolved,
+which counts as not met. It never fails the run.
 
 Outputs: ``items.parquet`` (one row per case: id, cluster, slice labels, ``to_review`` and, per
 system, the status and each score; never any input, output or rationale text),
@@ -101,7 +107,7 @@ from strata_forge.pipelines._grading import (
     rubric_schema,
 )
 from strata_forge.pipelines._guided import schema_digest
-from strata_forge.pipelines._review import CaseReview, Regression, review_block
+from strata_forge.pipelines._review import CaseReview, Regression, review_block, review_budget
 from strata_forge.pipelines.inference_runner import FAILED_ROWS_FILENAME
 from strata_forge.storage import HFHubClient
 from strata_forge.training.progress import JsonlProgressWriter, ProgressEvent
@@ -890,7 +896,7 @@ def _case_reviews(cases: _Cases, judged: _Judged, settings: GradeSettings) -> li
 
     A regression is per baseline and criterion with a pass rule (pass/fail, or ordinal with
     ``pass_at``): the baseline passed and the candidate failed, both graded. A criterion without a
-    pass rule has no pass to lose. A mark counts from any system's graded rationale."""
+    pass rule has no pass to lose. A mark counts only on the candidate's graded answer."""
     names = [o.name for o in settings.outputs]
     candidate, baselines = names[0], names[1:]
     ruled = [c for c in settings.rubric.criteria if c.scale == "pass_fail" or c.pass_at is not None]
@@ -906,12 +912,11 @@ def _case_reviews(cases: _Cases, judged: _Judged, settings: GradeSettings) -> li
             lost = tuple(c.id for c in ruled if c.passes(was[c.id]) and not c.passes(now[c.id]))
             if lost:
                 regressions.append(Regression(baseline=baseline, criteria=lost))
-        flagged = tuple(name for name in names if judged.marks[name][index] is True)
+        # Only a mark on the candidate's own answer: a baseline's stays beside its rationale.
+        flagged = judged.marks[candidate][index] is True
         if regressions or flagged:
             out.append(
-                CaseReview(
-                    row=index, item_id=item, regressions=tuple(regressions), flagged_by=flagged
-                )
+                CaseReview(row=index, item_id=item, regressions=tuple(regressions), flagged=flagged)
             )
     return out
 
@@ -944,7 +949,7 @@ def _report(
                 ],
             }
         )
-    return {
+    report: dict[str, Any] = {
         "schema": GRADES_SCHEMA,
         "grade_schema": GRADE_SCHEMA_VERSION,
         "candidate": settings.candidate.name,
@@ -996,10 +1001,14 @@ def _report(
         "tier_rule": None,
         "slices": slices,
         "agreement": _agreement(cases, outputs, judged, settings),
-        "review": review_block(
-            reviews, grader_flags=settings.rubric.review_instruction is not None
-        ),
     }
+    # Sized against the rest of the report, so the block never pushes it past what is read.
+    report["review"] = review_block(
+        reviews,
+        grader_flags=settings.rubric.review_instruction is not None,
+        max_bytes=review_budget(report),
+    )
+    return report
 
 
 def _put(metrics: dict[str, float], key: str, value: float | None) -> None:

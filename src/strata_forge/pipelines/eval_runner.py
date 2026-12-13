@@ -38,10 +38,10 @@ The rules the report follows:
   paired raw Brier delta and the SD of the per-item Brier differences. Temperatures produce these
   reads and select nothing.
 - The report's ``review`` block names the cases a person should review
-  (:mod:`strata_forge.pipelines._review`): every scored row where the candidate is wrong and a
-  baseline is right. Both must have read the row: an overflowed system has no answer to compare,
-  and an excluded or refused row is no system's. A missing prediction is wrong here as everywhere
-  in the report. The items file marks each such row ``to_review``.
+  (:mod:`strata_forge.pipelines._review`): every row, neither excluded nor refused, where the
+  candidate is wrong and a baseline is right, provided the candidate did not overflow it and the
+  baseline read it (an overflowed system has no answer to compare). A missing prediction is
+  wrong here as everywhere in the report. The items file marks each such row ``to_review``.
 
 The report carries no item text: ids, gold labels, mapped predictions and slice values only.
 """
@@ -102,7 +102,7 @@ from strata_forge.pipelines._common import (
     write_manifest,
     write_receipt,
 )
-from strata_forge.pipelines._review import CaseReview, Regression, review_block
+from strata_forge.pipelines._review import CaseReview, Regression, review_block, review_budget
 from strata_forge.storage import HFHubClient
 from strata_forge.training.progress import JsonlProgressWriter, ProgressEvent
 
@@ -1660,7 +1660,7 @@ def _report(
     reviews: list[CaseReview],
 ) -> dict[str, Any]:
     settings = spec.evaluation
-    return {
+    report: dict[str, Any] = {
         "calibration": _calibration_report(spec, probabilities),
         "schema": REPORT_SCHEMA,
         "labels": list(settings.labels),
@@ -1694,8 +1694,10 @@ def _report(
             "min_slice_rows": settings.min_slice_rows,
         },
         "slices": slices,
-        "review": review_block(reviews),
     }
+    # Sized against the rest of the report, so the block never pushes it past what is read.
+    report["review"] = review_block(reviews, max_bytes=review_budget(report))
+    return report
 
 
 async def _push(spec: EvalSpec, files: dict[str, Path], hf_token: str) -> tuple[str, str | None]:

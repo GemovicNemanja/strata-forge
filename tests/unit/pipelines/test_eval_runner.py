@@ -1120,7 +1120,9 @@ async def test_the_report_names_the_regressions_a_person_should_review(
     assert review["rule"] == "strata.eval.review/v1"
     assert review["count"] == len(regressed)
     assert review["reasons"] == {"regression": len(regressed)}
-    assert review["truncated"] is False
+    assert (review["truncated"], review["unlisted"]) == (False, 0)
+    # A report this small leaves the block its whole byte budget.
+    assert review["max_bytes"] == 1024 * 1024
     assert review["cases"] == [
         {"item_id": item, "reasons": ["regression"], "regressions": [{"baseline": "baseline"}]}
         for item in regressed

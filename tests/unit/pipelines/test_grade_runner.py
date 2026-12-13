@@ -110,9 +110,13 @@ def _scripted_reply(text: str, mode: str) -> tuple[str | None, str | None, bool 
         "rationale": f"the answer is {'fine' if good else 'wrong'}",
         "scores": {"policy": good, "helpfulness": score},
     }
-    if "needs_review (" in text:
-        # The rubric asks for a mark: the judge marks the twelfth case's bad answer only.
-        reply["needs_review"] = "answer 12 BAD" in text
+    if "needs_review (" in text and mode != "no_mark":
+        # The rubric asks for a mark. Case 10: both answers are bad and both are marked. Case 12:
+        # only the baseline's answer is bad and marked. "baseline_mark" marks case 12 alone.
+        marked = (
+            ("answer 12 BAD",) if mode == "baseline_mark" else ("answer 10 BAD", "answer 12 BAD")
+        )
+        reply["needs_review"] = any(m in text for m in marked)
     return json.dumps(reply), None, True
 
 
@@ -580,7 +584,6 @@ def test_the_report_names_the_regressions_a_person_should_review(env: dict[str, 
             "item_id": item,
             "reasons": ["regression"],
             "regressions": [{"baseline": "baseline", "criteria": lost}],
-            "flagged_by": [],
         }
         for item, lost in expected.items()
     ]
@@ -606,12 +609,16 @@ def test_an_unscored_case_is_never_listed_for_being_unscored(env: dict[str, Any]
     assert report["slices"][0]["systems"]["candidate"]["unscored"]["output_missing"] == 1
 
 
+_INSTRUCTION = "Mark it when the answer needs a person's eyes."
+
+
+def _marked_spec() -> gr.GradeSpec:
+    return _spec(rubric={**_settings()["rubric"], "review_instruction": _INSTRUCTION})
+
+
 def test_a_rubric_may_ask_the_judge_to_mark_cases_for_review(env: dict[str, Any]) -> None:
     _write(env)
-    settings = _settings()
-    instruction = "Mark it when the answer needs a person's eyes."
-    rubric = {**settings["rubric"], "review_instruction": instruction}
-    _run(_spec(rubric=rubric), env["tmp"])
+    _run(_marked_spec(), env["tmp"])
     (judge,) = env["judge"]
     assert judge["spec"].hyperparams.guided_json["required"] == [
         "rationale",
@@ -619,31 +626,37 @@ def test_a_rubric_may_ask_the_judge_to_mark_cases_for_review(env: dict[str, Any]
         "needs_review",
     ]
     assert (
-        f"needs_review (true to mark this case for a person's review, else false): {instruction}"
+        f"needs_review (true to mark this case for a person's review, else false): {_INSTRUCTION}"
         in env["rendered"][0]
     )
     report = json.loads((_outdir(env) / "metrics.json").read_text())
-    assert report["rubric"]["review_instruction"] == instruction
+    assert report["rubric"]["review_instruction"] == _INSTRUCTION
     review = report["review"]
     expected = _expected_regressions()
-    # Case 12: the baseline's answer is bad and the judge marked it; the candidate did not regress.
+    # Neither marked case is a regression: the marks alone decide them.
+    assert "q-010" not in expected
     assert "q-012" not in expected
+    # Case 10's candidate answer was marked: it is to review. Case 12's only mark is on the
+    # baseline's answer: it is not.
     assert review["reasons"] == {"regression": len(expected), "grader_flagged": 1}
     assert review["count"] == len(expected) + 1
-    marked = next(case for case in review["cases"] if case["item_id"] == "q-012")
-    assert marked == {
-        "item_id": "q-012",
+    listed = {case["item_id"]: case for case in review["cases"]}
+    assert listed["q-010"] == {
+        "item_id": "q-010",
         "reasons": ["grader_flagged"],
         "regressions": [],
-        "flagged_by": ["baseline"],
     }
+    assert "q-012" not in listed
     # Cases stay in gold row order.
     order = [case["item_id"] for case in review["cases"]]
     assert order == sorted(order)
-    # The mark rides with the rationale it belongs to.
+    items = pq.read_table(str(_outdir(env) / "items.parquet")).to_pylist()
+    assert items[10]["to_review"] is True
+    assert items[12]["to_review"] is False
+    # Every mark rides with the rationale it belongs to, the baseline's included.
     rationales = pq.read_table(str(_outdir(env) / "rationales.parquet")).to_pylist()
     flagged = [(r["item_id"], r["system"]) for r in rationales if r["needs_review"]]
-    assert flagged == [("q-012", "baseline")]
+    assert flagged == [("q-010", "candidate"), ("q-010", "baseline"), ("q-012", "baseline")]
     assert all(isinstance(r["needs_review"], bool) for r in rationales)
     # The mark selects cases only: every score and aggregate is the unmarked run's.
     _run(_spec(), env["tmp"])
@@ -651,3 +664,32 @@ def test_a_rubric_may_ask_the_judge_to_mark_cases_for_review(env: dict[str, Any]
     assert plain["slices"] == report["slices"]
     assert plain["agreement"] == report["agreement"]
     assert "review_instruction" not in plain["rubric"]
+
+
+def test_a_mark_on_a_baseline_s_answer_alone_queues_nothing(env: dict[str, Any]) -> None:
+    env["judge_mode"] = "baseline_mark"
+    _write(env)
+    _run(_marked_spec(), env["tmp"])
+    review = json.loads((_outdir(env) / "metrics.json").read_text())["review"]
+    expected = _expected_regressions()
+    assert review["reasons"] == {"regression": len(expected), "grader_flagged": 0}
+    assert [case["item_id"] for case in review["cases"]] == list(expected)
+    rationales = pq.read_table(str(_outdir(env) / "rationales.parquet")).to_pylist()
+    assert [(r["item_id"], r["system"]) for r in rationales if r["needs_review"]] == [
+        ("q-012", "baseline")
+    ]
+
+
+def test_a_reply_without_the_asked_mark_is_unscored_and_never_fails_the_run(
+    env: dict[str, Any],
+) -> None:
+    env["judge_mode"] = "no_mark"
+    _write(env)
+    destination, events = _run(_marked_spec(), env["tmp"])
+    assert destination == f"u/grades@{'e' * 40}"
+    assert events[-1]["kind"] == "end"
+    report = json.loads((_outdir(env) / "metrics.json").read_text())
+    cand = report["slices"][0]["systems"]["candidate"]
+    assert cand["unscored"]["judge_invalid"] == _N
+    assert cand["gate"] == "unresolved"
+    assert report["review"]["count"] == 0

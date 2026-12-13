@@ -17,7 +17,9 @@ A rubric may also ask the judge to mark a case for a person's review: with a
 gains a ``needs_review`` line and the answer a required boolean ``needs_review`` after the
 scores. A rubric without one is unchanged in every respect, its digest and answer schema
 included, and its grades carry no mark (``needs_review`` None: not asked, which is not false).
-The mark selects cases for review only; it is never a score and never enters an aggregate.
+The mark selects cases for review only; it is never a score and never enters an aggregate. Asking
+for it changes the judge's prompt, schema and digest, so scores can move, and a reply without it
+is not a complete answer (unscored ``judge_invalid``, out of coverage).
 
 Everything here is pure; the run around it is :mod:`strata_forge.pipelines.grade_runner`.
 """
