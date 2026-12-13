@@ -163,3 +163,77 @@ def test_rationales_are_bounded() -> None:
 def test_the_digest_pins_the_rubric() -> None:
     assert rubric_digest(_rubric()) == rubric_digest(_rubric())
     assert rubric_digest(_rubric()) != rubric_digest(_rubric(name="other"))
+
+
+_REVIEW = "Mark it when the answer quotes a refund amount the policy does not state."
+
+
+def test_a_rubric_without_a_review_instruction_is_unchanged() -> None:
+    rubric = _rubric()
+    assert rubric.review_instruction is None
+    dumped = rubric.model_dump(mode="json")
+    assert "review_instruction" not in dumped
+    # The digest is the one the rubric always had: its canonical JSON, with no new key in it.
+    import hashlib
+
+    canonical = json.dumps(dumped, sort_keys=True, separators=(",", ":"))
+    assert rubric_digest(rubric) == hashlib.sha256(canonical.encode()).hexdigest()
+    assert rubric_schema(rubric)["required"] == ["rationale", "scores"]
+    grade = parse_grade(
+        json.dumps({"rationale": "ok", "scores": {"policy": True, "helpfulness": 4}}), rubric
+    )
+    assert grade is not None
+    assert grade.needs_review is None
+    assert "needs_review" not in render_criteria(rubric)
+
+
+def test_a_review_instruction_asks_the_judge_for_a_boolean_mark() -> None:
+    rubric = _rubric(review_instruction=_REVIEW)
+    assert rubric_digest(rubric) != rubric_digest(_rubric())
+    assert rubric.model_dump(mode="json")["review_instruction"] == _REVIEW
+    schema = rubric_schema(rubric)
+    assert schema_problem(schema) is None
+    assert list(schema["properties"]) == ["rationale", "scores", "needs_review"]
+    assert schema["required"] == ["rationale", "scores", "needs_review"]
+    assert schema["properties"]["needs_review"] == {"type": "boolean"}
+    validator = OutputValidator(schema)
+    good = {"rationale": "x", "scores": {"policy": True, "helpfulness": 4}, "needs_review": True}
+    assert validator.error(json.dumps(good)) is None
+    assert validator.error(json.dumps({**good, "needs_review": "yes"})) is not None
+    assert validator.error(json.dumps({k: v for k, v in good.items() if k != "needs_review"}))
+    assert render_criteria(rubric).splitlines()[-1] == (
+        "needs_review (true to mark this case for a person's review, else false): " + _REVIEW
+    )
+    # The numbered criteria are the ones a rubric without a mark renders.
+    assert render_criteria(rubric).startswith(render_criteria(_rubric()) + "\n")
+
+
+def test_parse_grade_reads_the_mark_only_when_the_rubric_asks_for_it() -> None:
+    rubric = _rubric(review_instruction=_REVIEW)
+    scores = {"policy": False, "helpfulness": 2}
+    for mark in (True, False):
+        grade = parse_grade(
+            json.dumps({"rationale": "x", "scores": scores, "needs_review": mark}), rubric
+        )
+        assert grade is not None
+        assert grade.needs_review is mark
+        assert grade.scores == {"policy": 0, "helpfulness": 2}
+    for bad in (
+        json.dumps({"rationale": "x", "scores": scores}),
+        json.dumps({"rationale": "x", "scores": scores, "needs_review": 1}),
+        json.dumps({"rationale": "x", "scores": scores, "needs_review": None}),
+        json.dumps({"rationale": "x", "scores": scores, "needs_review": "true"}),
+        '{"rationale": "x", "scores": {"policy": false, "helpfulness": 2}, '
+        '"needs_review": true, "needs_review": false}',
+    ):
+        assert parse_grade(bad, rubric) is None, bad
+    # A rubric that asks for no mark refuses one.
+    reply = json.dumps({"rationale": "x", "scores": scores, "needs_review": True})
+    assert parse_grade(reply, _rubric()) is None
+
+
+def test_a_review_instruction_is_bounded_text() -> None:
+    with pytest.raises(ValidationError):
+        _rubric(review_instruction="")
+    with pytest.raises(ValidationError):
+        _rubric(review_instruction="x" * 2001)

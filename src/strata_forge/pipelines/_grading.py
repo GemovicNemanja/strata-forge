@@ -12,6 +12,13 @@ The judge answers under a guided-JSON schema built from the rubric (:func:`rubri
 criterion and nothing else. A reply that is not valid against that schema, after the inference
 runner's one repair turn, is UNSCORED with a reason, never a fail and never a pass.
 
+A rubric may also ask the judge to mark a case for a person's review: with a
+``review_instruction`` (when to mark one, in the rubric author's words), the ``{criteria}`` text
+gains a ``needs_review`` line and the answer a required boolean ``needs_review`` after the
+scores. A rubric without one is unchanged in every respect, its digest and answer schema
+included, and its grades carry no mark (``needs_review`` None: not asked, which is not false).
+The mark selects cases for review only; it is never a score and never enters an aggregate.
+
 Everything here is pure; the run around it is :mod:`strata_forge.pipelines.grade_runner`.
 """
 
@@ -29,6 +36,7 @@ __all__ = [
     "GRADE_SCHEMA_VERSION",
     "MAX_RATIONALE_CHARS",
     "OUTPUT_PLACEHOLDER",
+    "REVIEW_KEY",
     "Criterion",
     "Grade",
     "Rubric",
@@ -43,6 +51,8 @@ GRADE_SCHEMA_VERSION = "strata.grade/v1"
 #: The two placeholders the run fills itself; neither may be mapped to a gold column.
 OUTPUT_PLACEHOLDER = "output"
 CRITERIA_PLACEHOLDER = "criteria"
+#: The answer key a rubric with a ``review_instruction`` adds: the judge's mark for review.
+REVIEW_KEY = "needs_review"
 _CRITERION_ID_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 #: Names a criterion id may not take, because the ``end`` event's headline keys are built from
 #: criterion ids (``<id>``, ``<id>_lower``, ``delta_<id>__<baseline>``, ``agreement_<id>``) beside
@@ -141,6 +151,11 @@ class Rubric(BaseModel):
     criteria: tuple[Criterion, ...] = Field(min_length=1, max_length=_MAX_CRITERIA)
     #: At most 2,000 characters: a rationale may quote the output it grades, so it is bounded.
     rationale_max_chars: int = Field(default=1500, ge=1, le=MAX_RATIONALE_CHARS)
+    #: When the judge should mark a case for a person's review; None asks for no mark. Left out
+    #: of every dump when None, so a rubric without it keeps the digest it always had.
+    review_instruction: str | None = Field(
+        default=None, min_length=1, max_length=2000, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def _well_formed(self) -> Rubric:
@@ -179,6 +194,11 @@ def render_criteria(rubric: Rubric) -> str:
         else:
             scale = f"an integer from {criterion.min} to {criterion.max}"
         lines.append(f"{index}. {criterion.id} ({scale}): {criterion.description}")
+    if rubric.review_instruction is not None:
+        lines.append(
+            f"{REVIEW_KEY} (true to mark this case for a person's review, else false): "
+            f"{rubric.review_instruction}"
+        )
     return "\n".join(lines)
 
 
@@ -186,7 +206,8 @@ def rubric_schema(rubric: Rubric) -> dict[str, Any]:
     """The guided-JSON schema of the judge's answer: a rationale, then one score per criterion.
 
     ``rationale`` is listed first so a grammar-constrained judge writes its reasons before its
-    scores. Every key is required and nothing else is admitted.
+    scores. Every key is required and nothing else is admitted. A rubric with a
+    ``review_instruction`` adds a required boolean ``needs_review`` after the scores.
     """
     scores: dict[str, Any] = {}
     for criterion in rubric.criteria:
@@ -198,22 +219,25 @@ def rubric_schema(rubric: Rubric) -> dict[str, Any]:
                 "minimum": criterion.min,
                 "maximum": criterion.max,
             }
+    properties: dict[str, Any] = {
+        "rationale": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": rubric.rationale_max_chars,
+        },
+        "scores": {
+            "type": "object",
+            "properties": scores,
+            "required": [criterion.id for criterion in rubric.criteria],
+            "additionalProperties": False,
+        },
+    }
+    if rubric.review_instruction is not None:
+        properties[REVIEW_KEY] = {"type": "boolean"}
     return {
         "type": "object",
-        "properties": {
-            "rationale": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": rubric.rationale_max_chars,
-            },
-            "scores": {
-                "type": "object",
-                "properties": scores,
-                "required": [criterion.id for criterion in rubric.criteria],
-                "additionalProperties": False,
-            },
-        },
-        "required": ["rationale", "scores"],
+        "properties": properties,
+        "required": list(properties),
         "additionalProperties": False,
     }
 
@@ -225,12 +249,14 @@ def rubric_digest(rubric: Rubric) -> str:
 
 
 class Grade(BaseModel):
-    """One judged case: each criterion's score (pass/fail as 1/0) and the judge's rationale."""
+    """One judged case: each criterion's score (pass/fail as 1/0) and the judge's rationale, with
+    its mark for review when the rubric asks for one (None when it does not)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     scores: dict[str, int]
     rationale: str
+    needs_review: bool | None = None
 
 
 def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -249,8 +275,9 @@ def parse_grade(text: str | None, rubric: Rubric) -> Grade | None:
     """The judge's reply read against the rubric, or None when it is not a complete answer.
 
     The run validated the reply against :func:`rubric_schema` already; this re-checks what the
-    report relies on (exactly ``rationale`` and ``scores``, no repeated key, a rationale with text,
-    every criterion present, in range, of the right type), so a grammar backend that enforced less
+    report relies on (exactly ``rationale`` and ``scores``, plus a boolean ``needs_review`` when the
+    rubric asks for one; no repeated key, a rationale with text, every criterion present, in
+    range, of the right type), so a grammar backend that enforced less
     than the schema can never put an out-of-scale score into an aggregate. The rationale is kept,
     cut to the rubric's limit; it may quote the graded output.
     """
@@ -263,7 +290,11 @@ def parse_grade(text: str | None, rubric: Rubric) -> Grade | None:
     if not isinstance(loaded, dict):
         return None
     reply = cast("dict[str, object]", loaded)
-    if set(reply) != {"rationale", "scores"}:
+    asks_review = rubric.review_instruction is not None
+    if set(reply) != {"rationale", "scores", *((REVIEW_KEY,) if asks_review else ())}:
+        return None
+    mark = reply.get(REVIEW_KEY)
+    if asks_review and not isinstance(mark, bool):
         return None
     rationale = reply["rationale"]
     raw = reply["scores"]
@@ -285,4 +316,8 @@ def parse_grade(text: str | None, rubric: Rubric) -> Grade | None:
             if not (criterion.min or 0) <= value <= (criterion.max or 0):
                 return None
             scores[criterion.id] = value
-    return Grade(scores=scores, rationale=rationale[: rubric.rationale_max_chars])
+    return Grade(
+        scores=scores,
+        rationale=rationale[: rubric.rationale_max_chars],
+        needs_review=mark if isinstance(mark, bool) else None,
+    )

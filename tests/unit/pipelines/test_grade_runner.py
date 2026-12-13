@@ -106,10 +106,13 @@ def _scripted_reply(text: str, mode: str) -> tuple[str | None, str | None, bool 
         return "{not json", None, False
     good = "GOOD" in text
     score = int(text.split("score=")[1].split()[0])
-    reply = {
+    reply: dict[str, Any] = {
         "rationale": f"the answer is {'fine' if good else 'wrong'}",
         "scores": {"policy": good, "helpfulness": score},
     }
+    if "needs_review (" in text:
+        # The rubric asks for a mark: the judge marks the twelfth case's bad answer only.
+        reply["needs_review"] = "answer 12 BAD" in text
     return json.dumps(reply), None, True
 
 
@@ -534,3 +537,117 @@ def test_a_slice_column_with_too_many_values_is_refused(env: dict[str, Any]) -> 
     _write(env)
     with pytest.raises(RunError, match="not a slice label"):
         _run(_spec(), env["tmp"])
+
+
+# ------------------------------------------------------------------ cases to review
+
+
+def _expected_regressions(cand_missing: tuple[int, ...] = ()) -> dict[str, list[str]]:
+    """The scripted judge's regressions: the baseline passes a criterion the candidate fails."""
+    out: dict[str, list[str]] = {}
+    for i in range(_N):
+        if i in cand_missing:
+            continue
+        cand_good, base_good = i % 5 != 0, i % 2 != 0
+        cand_score = 3 + (i % 3) if cand_good else 1
+        base_score = 3 + (i % 3) if base_good else 1
+        lost = [
+            criterion
+            for criterion, was, now in (
+                ("policy", base_good, cand_good),
+                ("helpfulness", base_score >= 4, cand_score >= 4),
+            )
+            if was and not now
+        ]
+        if lost:
+            out[f"q-{i:03d}"] = lost
+    return out
+
+
+def test_the_report_names_the_regressions_a_person_should_review(env: dict[str, Any]) -> None:
+    _write(env)
+    _run(_spec(), env["tmp"])
+    report = json.loads((_outdir(env) / "metrics.json").read_text())
+    expected = _expected_regressions()
+    assert expected  # the fixture has some, on both criteria
+    review = report["review"]
+    assert review["rule"] == "strata.eval.review/v1"
+    assert review["count"] == len(expected)
+    # The rubric asks for no mark: none was asked, which is not zero.
+    assert review["reasons"] == {"regression": len(expected), "grader_flagged": None}
+    assert review["cases"] == [
+        {
+            "item_id": item,
+            "reasons": ["regression"],
+            "regressions": [{"baseline": "baseline", "criteria": lost}],
+            "flagged_by": [],
+        }
+        for item, lost in expected.items()
+    ]
+    # The policy regressions are the comparison's pass-to-fail transitions.
+    moves = report["slices"][0]["comparisons"][0]["criteria"]["policy"]["transitions"]
+    assert moves["pass_to_fail"] == sum(1 for lost in expected.values() if "policy" in lost)
+    items = pq.read_table(str(_outdir(env) / "items.parquet")).to_pylist()
+    assert [row["item_id"] for row in items if row["to_review"]] == list(expected)
+    flat = json.dumps(review)
+    assert "the answer is" not in flat
+    assert "answer 5" not in flat
+
+
+def test_an_unscored_case_is_never_listed_for_being_unscored(env: dict[str, Any]) -> None:
+    # Case 5 would be a regression; with no candidate output it is unscored instead.
+    env["cand"] = _outputs(5, missing=(5,))
+    _write(env)
+    _run(_spec(), env["tmp"])
+    report = json.loads((_outdir(env) / "metrics.json").read_text())
+    expected = _expected_regressions(cand_missing=(5,))
+    assert "q-005" in _expected_regressions()
+    assert [case["item_id"] for case in report["review"]["cases"]] == list(expected)
+    assert report["slices"][0]["systems"]["candidate"]["unscored"]["output_missing"] == 1
+
+
+def test_a_rubric_may_ask_the_judge_to_mark_cases_for_review(env: dict[str, Any]) -> None:
+    _write(env)
+    settings = _settings()
+    instruction = "Mark it when the answer needs a person's eyes."
+    rubric = {**settings["rubric"], "review_instruction": instruction}
+    _run(_spec(rubric=rubric), env["tmp"])
+    (judge,) = env["judge"]
+    assert judge["spec"].hyperparams.guided_json["required"] == [
+        "rationale",
+        "scores",
+        "needs_review",
+    ]
+    assert (
+        f"needs_review (true to mark this case for a person's review, else false): {instruction}"
+        in env["rendered"][0]
+    )
+    report = json.loads((_outdir(env) / "metrics.json").read_text())
+    assert report["rubric"]["review_instruction"] == instruction
+    review = report["review"]
+    expected = _expected_regressions()
+    # Case 12: the baseline's answer is bad and the judge marked it; the candidate did not regress.
+    assert "q-012" not in expected
+    assert review["reasons"] == {"regression": len(expected), "grader_flagged": 1}
+    assert review["count"] == len(expected) + 1
+    marked = next(case for case in review["cases"] if case["item_id"] == "q-012")
+    assert marked == {
+        "item_id": "q-012",
+        "reasons": ["grader_flagged"],
+        "regressions": [],
+        "flagged_by": ["baseline"],
+    }
+    # Cases stay in gold row order.
+    order = [case["item_id"] for case in review["cases"]]
+    assert order == sorted(order)
+    # The mark rides with the rationale it belongs to.
+    rationales = pq.read_table(str(_outdir(env) / "rationales.parquet")).to_pylist()
+    flagged = [(r["item_id"], r["system"]) for r in rationales if r["needs_review"]]
+    assert flagged == [("q-012", "baseline")]
+    assert all(isinstance(r["needs_review"], bool) for r in rationales)
+    # The mark selects cases only: every score and aggregate is the unmarked run's.
+    _run(_spec(), env["tmp"])
+    plain = json.loads((_outdir(env) / "metrics.json").read_text())
+    assert plain["slices"] == report["slices"]
+    assert plain["agreement"] == report["agreement"]
+    assert "review_instruction" not in plain["rubric"]
