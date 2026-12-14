@@ -1182,11 +1182,12 @@ candidate-minus-baseline delta per baseline with its paired discordance rate
 ``min_slice_rows`` rows is reported with ``diagnostic: true``. An interval
 records ``undefined_resamples`` (see the metrics reference); a one-sided bound is
 the matching end of the two-sided interval. The outputs are ``items.parquet``
-(per gold item: id, gold, cluster, ``excluded``, ``slice__<column>``, and per
-system ``pred__<name>`` and ``correct__<name>``), ``metrics.json`` (schema
-``strata.eval.report/v1``: the systems with their join counts, the population,
-and one entry per slice with ``n``, ``clusters``, ``diagnostic``, per-system
-intervals, the overall per-class scores and confusion, and the comparisons),
+(per gold item: id, gold, cluster, ``excluded``, ``slice__<column>``, per
+system ``pred__<name>`` and ``correct__<name>``, and ``to_review``),
+``metrics.json`` (schema ``strata.eval.report/v1``: the systems with their join
+counts, the population, one entry per slice with ``n``, ``clusters``,
+``diagnostic``, per-system intervals, the overall per-class scores and
+confusion, and the comparisons, and the [cases to review](#cases-to-review)),
 ``manifest.json`` (``kind`` ``evaluation``: the pinned inputs, settings,
 engine, counts, and the overall read's ``bootstrap`` contract id, NumPy version,
 seed, resamples and cluster count) and a dataset card whose ``configs:`` points the Hub viewer
@@ -1250,6 +1251,58 @@ population, the fold rule, each system's per-fold temperatures and its own
 temperature. No temperature selects a system, a reference or a threshold. The
 ``end`` event adds the candidate's raw ``brier`` and its bounds.
 
+### Cases to review
+
+Both evaluation reports name the cases a person should review, in a top-level
+``review`` block of ``metrics.json`` (``strata_forge.pipelines._review``), so a
+control plane can open a review queue from the report alone. A case is to review
+when **the candidate is wrong where a baseline was right** (a regression, against
+any baseline and, graded, on any criterion with a pass rule), or when **the
+grader marked the candidate's own answer for review**. A mark on a baseline's
+answer is recorded beside that rationale and puts no case in the queue. Being
+unscored is never a reason: a case is not listed because a system could not be
+read on it.
+
+- Gold-label (``eval_runner``): the row is not excluded or refused, the
+  candidate did not overflow it and the baseline read it, the candidate's
+  prediction is not the gold label (a missing prediction is wrong, as in every
+  read of the report) and the baseline's is. With one baseline these are exactly
+  the comparison's ``baseline_only_correct`` rows; with several, a row another
+  baseline overflowed (so outside the shared population) is still listed against
+  each baseline that was right on it.
+- Graded (``grade_runner``): on a criterion with a pass rule (``pass_fail``, or
+  ``ordinal`` with ``pass_at``) the baseline passed and the candidate failed,
+  both graded (the comparison's ``pass_to_fail`` transitions); or the judge
+  marked the candidate's graded answer, which it does only when the rubric
+  carries a ``review_instruction`` (below).
+
+The block is ``{"rule", "count", "reasons", "cases", "unlisted", "truncated",
+"max_cases", "max_bytes", "max_id_chars"}``. ``rule`` (``strata.eval.review/v1``)
+versions the block and its rule; the report's own schema string is unchanged.
+``count`` is every case to review and ``reasons`` counts them per reason
+(``regression``, and for a graded report ``grader_flagged``, which is null when
+the rubric asks for no mark: not asked is not zero); a case with both reasons
+counts under each. ``cases`` lists them in gold row order, by id only:
+``item_id``, ``reasons`` and ``regressions`` (one ``{"baseline"}`` per baseline it
+regressed against, with the ``criteria`` it lost on a graded report). No label,
+prediction, score or text is listed. The list is bounded three ways, and
+``unlisted`` counts the cases left out (``truncated`` is true when any are):
+
+- at most ``max_cases`` (10,000) cases;
+- at most ``max_bytes`` of them as the report writes them: 1 MiB, or less when
+  the rest of the report leaves less room under 4 MiB (what strata-server reads
+  of a ``metrics.json``) after a 64 KiB margin, so the block never makes a
+  readable report unreadable; with no room it lists nothing. For ids of ordinary
+  length the byte cap binds well before the case cap;
+- an id longer than ``max_id_chars`` (128) is never listed, only counted: an id
+  column holding text would otherwise copy it into a file the app reads without
+  the row-level checks.
+
+Every case, listed or not, is marked in the items file's ``to_review`` column.
+The block is derived after the scores and changes none of them. A reader that
+does not know the block ignores it; a report without one (written before it
+existed) has its cases to review **not computed**, never zero.
+
 ### LLM grader (graded evaluation)
 
 ``python -m strata_forge.pipelines.grade_runner`` grades each system's OUTPUTS with
@@ -1263,7 +1316,19 @@ carries ``grading`` (``GradeSettings``):
   ``gold_column`` naming a human score of the same output in the output file. The
   template must contain ``{output}`` and ``{criteria}`` (the numbered criteria
   list); every other ``{name}`` is a gold column, mapped by ``column_mapping``,
-  which must map exactly those placeholders.
+  which must map exactly those placeholders. An optional ``review_instruction``
+  (1-2,000 characters, the rubric author's words for when a case needs a
+  person's review) asks the judge for a mark: the ``{criteria}`` text gains a
+  ``needs_review (true to mark this case for a person's review, else false):
+  <instruction>`` line after the numbered criteria, and the answer schema a
+  required boolean ``needs_review`` after ``scores``. Asking for the mark is not
+  free: the judge's prompt and answer schema change, and with them the rubric's
+  SHA-256, so scores can move against the same rubric without it; a reply
+  without the mark is ``judge_invalid`` for that (case, system), which leaves it
+  out of coverage and can turn a coverage gate to unresolved (not met). It never
+  fails the run. A rubric without one is unchanged: the key is left out of every
+  dump (pydantic's ``exclude_if``, hence the ``pydantic>=2.12`` floor), so its
+  SHA-256 and answer schema are the ones it always had.
 - ``judge_model_id`` and ``judge_revision`` (a full commit), and
   ``judge_hyperparams``: the judge's chat-run settings (``max_tokens``,
   ``temperature``, serving knobs). The grader owns ``engine`` (``vllm_chat``),
@@ -1308,13 +1373,19 @@ graded (``excludes_zero``, ``unresolved`` without bounds; null with
 ``transitions``. ``agreement`` holds, per system and
 criterion with a ``gold_column``, ``judge_agreement`` over the cases with both a
 gold and a judge score, plus ``n_gold``, ``coverage`` and cluster-bootstrap
-intervals of exact agreement and (ordinal) absolute error. ``items.parquet``
+intervals of exact agreement and (ordinal) absolute error. ``review`` names the
+[cases to review](#cases-to-review). ``items.parquet``
 holds one row per case: ``item_id``, ``cluster`` (null without a cluster
-column), ``slice__<column>`` and per system ``status__<s>``,
-``score__<criterion>__<s>``, ``gold__<criterion>__<s>`` and ``judge_retried__<s>``;
-it holds no input, output or rationale text. ``rationales.parquet`` holds
-``item_id``, ``system`` and the judge's ``rationale`` per graded case, capped at
-2,000 characters (a rubric may allow at most that much). **A rationale may quote
+column), ``slice__<column>``, per system ``status__<s>``,
+``score__<criterion>__<s>``, ``gold__<criterion>__<s>`` and ``judge_retried__<s>``,
+and ``to_review``; it holds no input, output or rationale text.
+``rationales.parquet`` holds ``item_id``, ``system`` and the judge's
+``rationale`` per graded case, capped at 2,000 characters (a rubric may allow at
+most that much), and, when the rubric has a ``review_instruction``, the judge's
+boolean ``needs_review`` mark (on every system's answer; only the candidate's
+queues a case). The mark only selects cases for review: no aggregate, delta or
+gate reads it, and a reply without it (when asked) is ``judge_invalid`` like any
+incomplete answer. **A rationale may quote
 the output it grades**, which is why it is kept apart: it is read by project
 members, and never reaches an agent beyond a capped excerpt. With the manifest
 and a card they are pushed in one commit to a private output repo; the ``end`` event's message is ``<repo>@<commit>`` and its metrics

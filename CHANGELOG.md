@@ -10,6 +10,23 @@ to `dev`; cutting a release renames that heading to the version and its date (se
 
 ### Added
 
+- Evaluation reports name the cases a person should review: a top-level `review` block in
+  `metrics.json` (rule `strata.eval.review/v1`) for both `strata.eval.report/v1` and
+  `strata.eval.grades/v1`, and a `to_review` column in `items.parquet`. A case is to review when
+  the candidate is wrong where a baseline was right (gold-label: a baseline's correct prediction
+  against the candidate's wrong or missing one; graded: a criterion with a pass rule passed by the
+  baseline and failed by the candidate), or when the grader marks the candidate's own answer for
+  review. Unscored cases are never listed for being unscored. The block lists ids of at most 128
+  characters only, in gold row order, at most 10,000 cases and 1 MiB as written, less when the rest
+  of the report leaves less room under the 4 MiB a reader accepts (`count`, `reasons`, `unlisted`
+  and `truncated` cover the rest). Schema strings, scores and gates are unchanged; a report
+  without the block has its cases to review not computed.
+- `Rubric.review_instruction`: an optional instruction for when the judge should mark a case for
+  review. With it the judge's prompt and answer schema (a required boolean `needs_review`, also
+  written to `rationales.parquet`) and so the rubric digest change, scores can move, and a reply
+  without the mark is `judge_invalid`; without it a rubric's digest, answer schema and rendered
+  criteria are unchanged.
+
 - `strata_forge.compute.runner_requirements()`: what a machine needs to run the remote runners, as
   one frozen, versioned `RunnerRequirements` (`RUNNER_REQUIREMENTS`, shape version
   `RUNNER_REQUIREMENTS_VERSION`). Python 3.14 with pip (from `requires-python`; the host need not
@@ -112,6 +129,8 @@ to `dev`; cutting a release renames that heading to the version and its date (se
 
 ### Changed
 
+- The `pydantic` floor is `>=2.12`: the rubric's optional field is left out of its dump with
+  `exclude_if`, which older releases ignore (and would then change every rubric digest).
 - `SSHBackend` runs its status, log, `read_file`, console and cancel commands under `bash -c`, as
   it already ran launch and workdir setup: sshd hands each command to the account's login shell,
   and a fish or tcsh login shell rejected their POSIX syntax, leaving a job unobservable and

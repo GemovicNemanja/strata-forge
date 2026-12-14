@@ -1098,3 +1098,160 @@ async def test_a_pushed_report_leaves_a_receipt_with_its_commit(
     # Pushed or not, the receipt is written; when pushed it names the commit the push made.
     output = receipt["output"]
     assert output is None or set(output) == {"repo_id", "commit_sha"}
+
+
+# ------------------------------------------------------------------ cases to review
+
+
+async def test_the_report_names_the_regressions_a_person_should_review(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
+) -> None:
+    code, events = await _run(monkeypatch, env, _spec())
+    assert code == 0, events[-1]
+    report = json.loads((_outdir(env) / "metrics.json").read_text())
+    gold, cand, base = env["gold"], env["cand"]["pred"], env["base"]["pred"]
+    regressed = [
+        item
+        for item, g, c, b in zip(gold["item_id"], gold["label"], cand, base, strict=True)
+        if b == g and c != g
+    ]
+    assert regressed  # the fixture has some
+    review = report["review"]
+    assert review["rule"] == "strata.eval.review/v1"
+    assert review["count"] == len(regressed)
+    assert review["reasons"] == {"regression": len(regressed)}
+    assert (review["truncated"], review["unlisted"]) == (False, 0)
+    # A report this small leaves the block its whole byte budget.
+    assert review["max_bytes"] == 1024 * 1024
+    assert review["cases"] == [
+        {"item_id": item, "reasons": ["regression"], "regressions": [{"baseline": "baseline"}]}
+        for item in regressed
+    ]
+    # The same rows the comparison counts as only the baseline got right.
+    (comparison,) = report["slices"][0]["comparisons"]
+    assert comparison["discordance"]["baseline_only_correct"] == len(regressed)
+    items = pq.read_table(str(_outdir(env) / "items.parquet")).to_pylist()
+    assert [row["item_id"] for row in items if row["to_review"]] == regressed
+    # Ids only: no gold label, prediction or text in the block.
+    flat = json.dumps(review)
+    assert "synthetic text" not in flat
+    assert not any(label in flat for label in LABELS)
+
+
+async def test_unscored_and_excluded_rows_are_never_listed_and_missing_ones_are_wrong(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
+) -> None:
+    gold = env["gold"]
+    labels = gold["label"]
+    other = {label: next(x for x in LABELS if x != label) for label in LABELS}
+    # The baseline is right on every row; the candidate right except where set below.
+    env["base"] = {
+        "item_id": list(gold["item_id"]),
+        "pred": list(labels),
+        "overflow": [False] * 60,
+    }
+    cand: list[str | None] = list(labels)
+    overflow = [False] * 60
+    cand[0] = other[labels[0]]  # wrong, but row 0 is excluded
+    cand[1] = other[labels[1]]  # wrong: a regression
+    cand[2] = None  # missing: wrong, a regression
+    cand[3] = "maybe"  # outside the labels: missing, a regression
+    overflow[4] = True  # overflowed: unscored, never listed
+    cand[4] = other[labels[4]]
+    env["cand"] = {"item_id": list(gold["item_id"]), "pred": cand, "overflow": overflow}
+    spec = _spec(
+        evaluation=_settings(
+            exclude_column="refused",
+            predictions={
+                "name": "candidate",
+                "repo_id": "u/cand",
+                "commit_sha": SHA_CAND,
+                "overflow_column": "overflow",
+            },
+        )
+    )
+    code, events = await _run(monkeypatch, env, spec)
+    assert code == 0, events[-1]
+    report = json.loads((_outdir(env) / "metrics.json").read_text())
+    review = report["review"]
+    assert [case["item_id"] for case in review["cases"]] == ["it-001", "it-002", "it-003"]
+    assert review["count"] == 3
+    items = pq.read_table(str(_outdir(env) / "items.parquet")).to_pylist()
+    assert [row["to_review"] for row in items[:6]] == [False, True, True, True, False, False]
+
+
+async def test_a_baseline_that_overflowed_a_row_was_not_right_on_it(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
+) -> None:
+    gold = env["gold"]
+    labels = gold["label"]
+    other = {label: next(x for x in LABELS if x != label) for label in LABELS}
+    overflow = [False] * 60
+    overflow[5] = True
+    env["base"] = {"item_id": list(gold["item_id"]), "pred": list(labels), "overflow": overflow}
+    env["cand"] = {
+        "item_id": list(gold["item_id"]),
+        "pred": [other[label] if i in (5, 6) else label for i, label in enumerate(labels)],
+        "overflow": [False] * 60,
+    }
+    spec = _spec(
+        evaluation=_settings(
+            compare_to=[
+                {
+                    "name": "baseline",
+                    "repo_id": "u/base",
+                    "commit_sha": SHA_BASE,
+                    "overflow_column": "overflow",
+                }
+            ]
+        )
+    )
+    code, events = await _run(monkeypatch, env, spec)
+    assert code == 0, events[-1]
+    review = json.loads((_outdir(env) / "metrics.json").read_text())["review"]
+    assert [case["item_id"] for case in review["cases"]] == ["it-006"]
+
+
+async def test_each_baseline_a_case_regressed_against_is_named(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
+) -> None:
+    gold = env["gold"]
+    labels = gold["label"]
+    other = {label: next(x for x in LABELS if x != label) for label in LABELS}
+    env["cand"] = {
+        "item_id": list(gold["item_id"]),
+        "pred": [other[label] if i in (1, 2) else label for i, label in enumerate(labels)],
+        "overflow": [False] * 60,
+    }
+    env["base"] = {
+        "item_id": list(gold["item_id"]),
+        "pred": [other[label] if i == 2 else label for i, label in enumerate(labels)],
+        "overflow": [False] * 60,
+    }
+    second = env["tmp"] / "second.parquet"
+    pq.write_table(
+        pa.Table.from_pydict(
+            {"item_id": list(gold["item_id"]), "pred": list(labels), "overflow": [False] * 60}
+        ),
+        str(second),
+    )
+    _Hub.files[("u/second", "f" * 40)] = second
+    spec = _spec(
+        evaluation=_settings(
+            compare_to=[
+                {"name": "baseline", "repo_id": "u/base", "commit_sha": SHA_BASE},
+                {"name": "second", "repo_id": "u/second", "commit_sha": "f" * 40},
+            ]
+        )
+    )
+    code, events = await _run(monkeypatch, env, spec)
+    assert code == 0, events[-1]
+    review = json.loads((_outdir(env) / "metrics.json").read_text())["review"]
+    assert review["cases"] == [
+        {
+            "item_id": "it-001",
+            "reasons": ["regression"],
+            "regressions": [{"baseline": "baseline"}, {"baseline": "second"}],
+        },
+        {"item_id": "it-002", "reasons": ["regression"], "regressions": [{"baseline": "second"}]},
+    ]

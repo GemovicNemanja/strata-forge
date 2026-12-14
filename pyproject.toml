@@ -37,7 +37,7 @@ classifiers = [
 # .github/workflows/clean-install.yml performs that fresh install every night (and on any branch
 # push touching this file) and builds every config a run builds.
 dependencies = [
-    "pydantic>=2.10,<3",
+    "pydantic>=2.12,<3",
     "pydantic-settings>=2.6,<3",
     # The floor is the release the Responses API path (`litellm.aresponses`) is tested against;
     # releases before 1.66 have no `aresponses` at all.
