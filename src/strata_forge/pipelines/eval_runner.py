@@ -37,6 +37,11 @@ The rules the report follows:
   Each has sum-form Brier with a cluster interval, NLL and top-label ECE; each comparison has a
   paired raw Brier delta and the SD of the per-item Brier differences. Temperatures produce these
   reads and select nothing.
+- The report's ``review`` block names the cases a person should review
+  (:mod:`strata_forge.pipelines._review`): every row, neither excluded nor refused, where the
+  candidate is wrong and a baseline is right, provided the candidate did not overflow it and the
+  baseline read it (an overflowed system has no answer to compare). A missing prediction is
+  wrong here as everywhere in the report. The items file marks each such row ``to_review``.
 
 The report carries no item text: ids, gold labels, mapped predictions and slice values only.
 """
@@ -97,6 +102,7 @@ from strata_forge.pipelines._common import (
     write_manifest,
     write_receipt,
 )
+from strata_forge.pipelines._review import CaseReview, Regression, review_block, review_budget
 from strata_forge.storage import HFHubClient
 from strata_forge.training.progress import JsonlProgressWriter, ProgressEvent
 
@@ -1476,10 +1482,42 @@ def _put_interval(metrics: dict[str, float], name: str, interval: dict[str, Any]
         metrics[f"{name}_upper"] = interval["upper"]
 
 
+# ------------------------------------------------------------------ review
+
+
+def _case_reviews(
+    gold: _Gold, systems: dict[str, _System], settings: EvalSettings
+) -> list[CaseReview]:
+    """Every row where the candidate is wrong and a baseline right, in gold row order.
+
+    The baselines are each compared on their own: a row is listed once, naming every baseline it
+    regressed against. A missing candidate prediction is wrong, as in every read of the report;
+    an overflowed one is unscored and never listed for that."""
+    candidate = systems[settings.predictions.name]
+    out: list[CaseReview] = []
+    for i, item in enumerate(gold.ids):
+        if gold.common_out(i) or candidate.status[i] == "overflow":
+            continue
+        if candidate.predictions[i] == gold.labels[i]:
+            continue
+        against = tuple(
+            Regression(baseline=source.name)
+            for source in settings.compare_to
+            if systems[source.name].status[i] == "ok"
+            and systems[source.name].predictions[i] == gold.labels[i]
+        )
+        if against:
+            out.append(CaseReview(row=i, item_id=item, regressions=against))
+    return out
+
+
 # ------------------------------------------------------------------ writing
 
 
-def _items_rows(gold: _Gold, systems: dict[str, _System]) -> list[dict[str, Any]]:
+def _items_rows(
+    gold: _Gold, systems: dict[str, _System], reviews: list[CaseReview]
+) -> list[dict[str, Any]]:
+    to_review = {case.row for case in reviews}
     rows: list[dict[str, Any]] = []
     for i, item in enumerate(gold.ids):
         row: dict[str, Any] = {
@@ -1496,6 +1534,7 @@ def _items_rows(gold: _Gold, systems: dict[str, _System]) -> list[dict[str, Any]
             row[f"pred__{name}"] = prediction
             row[f"status__{name}"] = system.status[i]
             row[f"correct__{name}"] = None if gold.common_out(i) else prediction == gold.labels[i]
+        row["to_review"] = i in to_review
         rows.append(row)
     return rows
 
@@ -1519,8 +1558,9 @@ configs:
 # Evaluation report
 
 Written by `strata_forge.pipelines.eval_runner`. `items.parquet` holds one row per gold item:
-its id, gold label, cluster, slice values and, per system, the mapped prediction and whether it
-was correct. `metrics.json` holds the report and `manifest.json` the pinned inputs.
+its id, gold label, cluster, slice values, per system the mapped prediction and whether it was
+correct, and `to_review` (the candidate is wrong where a baseline is right). `metrics.json` holds
+the report and `manifest.json` the pinned inputs.
 """
 
 
@@ -1530,8 +1570,9 @@ def _write_outputs(
     systems: dict[str, _System],
     report: dict[str, Any],
     outdir: Path,
+    reviews: list[CaseReview],
 ) -> dict[str, Path]:
-    items = _write_items(_items_rows(gold, systems), outdir)
+    items = _write_items(_items_rows(gold, systems, reviews), outdir)
     (outdir / REPORT_FILENAME).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     (outdir / _CARD_FILENAME).write_text(_CARD)
     overall = report["slices"][0]
@@ -1615,10 +1656,11 @@ def _report(
     gold: _Gold,
     systems: dict[str, _System],
     slices: list[dict[str, Any]],
-    probabilities: dict[str, _Probabilities] | None = None,
+    probabilities: dict[str, _Probabilities] | None,
+    reviews: list[CaseReview],
 ) -> dict[str, Any]:
     settings = spec.evaluation
-    return {
+    report: dict[str, Any] = {
         "calibration": _calibration_report(spec, probabilities),
         "schema": REPORT_SCHEMA,
         "labels": list(settings.labels),
@@ -1653,6 +1695,9 @@ def _report(
         },
         "slices": slices,
     }
+    # Sized against the rest of the report, so the block never pushes it past what is read.
+    report["review"] = review_block(reviews, max_bytes=review_budget(report))
+    return report
 
 
 async def _push(spec: EvalSpec, files: dict[str, Path], hf_token: str) -> tuple[str, str | None]:
@@ -1745,11 +1790,14 @@ async def _execute(spec: EvalSpec, secrets: RunSecrets, writer: JsonlProgressWri
                 writer,
                 ProgressEvent(kind="step", stage="run", step=step, total_steps=len(populations)),
             )
-    report = _report(spec, gold, systems, slices, probabilities)
+    reviews = _case_reviews(gold, systems, settings)
+    report = _report(spec, gold, systems, slices, probabilities, reviews)
 
     async with ticking_phase(phase, "Writing the report", stage="push"):
         outdir = results_dir(spec.run_id, name=_RESULTS_DIR_NAME)
-        files = await asyncio.to_thread(_write_outputs, spec, gold, systems, report, outdir)
+        files = await asyncio.to_thread(
+            _write_outputs, spec, gold, systems, report, outdir, reviews
+        )
     pushed: tuple[str, str | None] | None = None
     push_error: Exception | None = None
     if pushing and hf_token:

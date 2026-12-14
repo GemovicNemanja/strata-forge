@@ -25,9 +25,22 @@ cases both systems had graded, with pass/fail transitions. A criterion with a ``
 adds the judge's agreement with those gold scores
 (:func:`strata_forge.metrics.judge_agreement.judge_agreement`).
 
-Outputs: ``items.parquet`` (one row per case: id, cluster, slice labels and, per system, the
-status and each score; never any input, output or rationale text), ``rationales.parquet`` (the
-judge's rationale per graded case and system, capped at 2,000 characters; a rationale may quote
+The report's ``review`` block names the cases a person should review
+(:mod:`strata_forge.pipelines._review`): a case where, on a criterion with a pass rule, a baseline
+passed and the candidate failed, both graded; or one where the judge marked the CANDIDATE's graded
+answer for review. A baseline's mark is kept beside its rationale and queues nothing. An unscored
+case is never listed for being unscored. No aggregate reads a mark.
+
+Asking for the mark (``review_instruction``) is not free. The judge's prompt (the ``{criteria}``
+text) and answer schema change, and with them the rubric's digest, so scores can move against
+the same rubric without it. A reply without the mark is ``judge_invalid`` for that (case,
+system): it is unscored, leaves the reads' coverage, and can turn a coverage gate to unresolved,
+which counts as not met. It never fails the run.
+
+Outputs: ``items.parquet`` (one row per case: id, cluster, slice labels, ``to_review`` and, per
+system, the status and each score; never any input, output or rationale text),
+``rationales.parquet`` (the judge's rationale per graded case and system, capped at 2,000
+characters, with its ``needs_review`` mark when the rubric asks for one; a rationale may quote
 the output it grades, so it is kept apart), ``metrics.json`` (``strata.eval.grades/v1``),
 ``manifest.json`` and a dataset card, pushed in one commit to a private output repo. The ``end``
 event's message is ``<repo>@<commit>``.
@@ -85,6 +98,7 @@ from strata_forge.pipelines._grading import (
     GRADE_SCHEMA_VERSION,
     MAX_RATIONALE_CHARS,
     OUTPUT_PLACEHOLDER,
+    REVIEW_KEY,
     Criterion,
     Rubric,
     parse_grade,
@@ -93,6 +107,7 @@ from strata_forge.pipelines._grading import (
     rubric_schema,
 )
 from strata_forge.pipelines._guided import schema_digest
+from strata_forge.pipelines._review import CaseReview, Regression, review_block, review_budget
 from strata_forge.pipelines.inference_runner import FAILED_ROWS_FILENAME
 from strata_forge.storage import HFHubClient
 from strata_forge.training.progress import JsonlProgressWriter, ProgressEvent
@@ -618,6 +633,9 @@ class _Judged(BaseModel):
     scores: dict[str, list[dict[str, int] | None]]
     rationales: dict[str, list[str | None]]
     retried: dict[str, list[bool]]
+    #: The judge's mark for review per graded (case, system); None where the case was not graded
+    #: or the rubric asks for no mark.
+    marks: dict[str, list[bool | None]]
 
 
 class _JudgeProgress(JsonlProgressWriter):
@@ -688,6 +706,7 @@ def _read_judged(
     scores: dict[str, list[dict[str, int] | None]] = {name: [None] * n for name in outputs}
     rationales: dict[str, list[str | None]] = {name: [None] * n for name in outputs}
     retried: dict[str, list[bool]] = {name: [False] * n for name in outputs}
+    marks: dict[str, list[bool | None]] = {name: [None] * n for name in outputs}
     valid = table.get("json_valid", [None] * len(table["custom_id"]))
     again = table.get("json_retried", [False] * len(table["custom_id"]))
     seen: set[int] = set()
@@ -710,10 +729,13 @@ def _read_judged(
         status[name][index] = "graded"
         scores[name][index] = grade.scores
         rationales[name][index] = grade.rationale
+        marks[name][index] = grade.needs_review
     if len(seen) != len(pairs):
         msg = f"the judge answered {len(seen)} of {len(pairs)} cases"
         raise RunError(msg)
-    return _Judged(status=status, scores=scores, rationales=rationales, retried=retried)
+    return _Judged(
+        status=status, scores=scores, rationales=rationales, retried=retried, marks=marks
+    )
 
 
 # ------------------------------------------------------------------ the report
@@ -869,12 +891,43 @@ def _agreement(
     return out
 
 
+def _case_reviews(cases: _Cases, judged: _Judged, settings: GradeSettings) -> list[CaseReview]:
+    """Every case to review, in gold row order: a regression or a judge's mark.
+
+    A regression is per baseline and criterion with a pass rule (pass/fail, or ordinal with
+    ``pass_at``): the baseline passed and the candidate failed, both graded. A criterion without a
+    pass rule has no pass to lose. A mark counts only on the candidate's graded answer."""
+    names = [o.name for o in settings.outputs]
+    candidate, baselines = names[0], names[1:]
+    ruled = [c for c in settings.rubric.criteria if c.scale == "pass_fail" or c.pass_at is not None]
+    out: list[CaseReview] = []
+    for index, item in enumerate(cases.ids):
+        regressions: list[Regression] = []
+        now = judged.scores[candidate][index]
+        for baseline in baselines:
+            was = judged.scores[baseline][index]
+            # Scores exist exactly where a case was graded: both must have been.
+            if now is None or was is None:
+                continue
+            lost = tuple(c.id for c in ruled if c.passes(was[c.id]) and not c.passes(now[c.id]))
+            if lost:
+                regressions.append(Regression(baseline=baseline, criteria=lost))
+        # Only a mark on the candidate's own answer: a baseline's stays beside its rationale.
+        flagged = judged.marks[candidate][index] is True
+        if regressions or flagged:
+            out.append(
+                CaseReview(row=index, item_id=item, regressions=tuple(regressions), flagged=flagged)
+            )
+    return out
+
+
 def _report(
     spec: GradeSpec,
     cases: _Cases,
     outputs: dict[str, _Outputs],
     judged: _Judged,
     judge_manifest: dict[str, Any],
+    reviews: list[CaseReview],
 ) -> dict[str, Any]:
     settings = spec.grading
     names = [o.name for o in settings.outputs]
@@ -896,7 +949,7 @@ def _report(
                 ],
             }
         )
-    return {
+    report: dict[str, Any] = {
         "schema": GRADES_SCHEMA,
         "grade_schema": GRADE_SCHEMA_VERSION,
         "candidate": settings.candidate.name,
@@ -949,6 +1002,13 @@ def _report(
         "slices": slices,
         "agreement": _agreement(cases, outputs, judged, settings),
     }
+    # Sized against the rest of the report, so the block never pushes it past what is read.
+    report["review"] = review_block(
+        reviews,
+        grader_flags=settings.rubric.review_instruction is not None,
+        max_bytes=review_budget(report),
+    )
+    return report
 
 
 def _put(metrics: dict[str, float], key: str, value: float | None) -> None:
@@ -992,10 +1052,15 @@ def _headline(report: dict[str, Any]) -> dict[str, float]:
 
 
 def _items_rows(
-    cases: _Cases, outputs: dict[str, _Outputs], judged: _Judged, settings: GradeSettings
+    cases: _Cases,
+    outputs: dict[str, _Outputs],
+    judged: _Judged,
+    settings: GradeSettings,
+    reviews: list[CaseReview],
 ) -> list[dict[str, Any]]:
     """One text-free row per case: ids, cluster, slice labels, statuses and scores."""
     rubric = settings.rubric
+    to_review = {case.row for case in reviews}
     rows: list[dict[str, Any]] = []
     for index, item in enumerate(cases.ids):
         row: dict[str, Any] = {
@@ -1014,19 +1079,30 @@ def _items_rows(
                 if criterion.gold_column:
                     row[f"gold__{criterion.id}__{name}"] = outputs[name].gold[criterion.id][index]
             row[f"judge_retried__{name}"] = judged.retried[name][index]
+        row["to_review"] = index in to_review
         rows.append(row)
     return rows
 
 
-def _rationale_rows(cases: _Cases, judged: _Judged) -> list[dict[str, Any]]:
-    """One row per graded (case, system): the judge's rationale, capped. A rationale may quote the
-    output it grades, so it is kept apart from the text-free items file."""
-    return [
-        {"item_id": item, "system": name, "rationale": (text or "")[:MAX_RATIONALE_CHARS]}
-        for index, item in enumerate(cases.ids)
-        for name, texts in judged.rationales.items()
-        if (text := texts[index]) is not None
-    ]
+def _rationale_rows(cases: _Cases, judged: _Judged, *, marked: bool) -> list[dict[str, Any]]:
+    """One row per graded (case, system): the judge's rationale, capped, and its mark for review
+    when the rubric asks for one. A rationale may quote the output it grades, so it is kept apart
+    from the text-free items file."""
+    rows: list[dict[str, Any]] = []
+    for index, item in enumerate(cases.ids):
+        for name, texts in judged.rationales.items():
+            text = texts[index]
+            if text is None:
+                continue
+            row: dict[str, Any] = {
+                "item_id": item,
+                "system": name,
+                "rationale": text[:MAX_RATIONALE_CHARS],
+            }
+            if marked:
+                row[REVIEW_KEY] = judged.marks[name][index]
+            rows.append(row)
+    return rows
 
 
 _CARD = """---
@@ -1039,10 +1115,10 @@ configs:
 # Graded evaluation
 
 Written by `strata_forge.pipelines.grade_runner`. `items.parquet` holds one row per case: its id,
-cluster, slice labels and, per system, the grading status and each criterion's score; it holds no
-input or output text. `rationales.parquet` holds the judge's rationale per graded case and system,
-capped at 2,000 characters; a rationale may quote the output it grades. `metrics.json` holds the
-report and `manifest.json` the pinned inputs.
+cluster, slice labels, `to_review` and, per system, the grading status and each criterion's
+score; it holds no input or output text. `rationales.parquet` holds the judge's rationale per
+graded case and system, capped at 2,000 characters; a rationale may quote the output it grades.
+`metrics.json` holds the report and `manifest.json` the pinned inputs.
 """
 
 
@@ -1053,19 +1129,28 @@ def _write_outputs(
     judged: _Judged,
     report: dict[str, Any],
     outdir: Path,
+    reviews: list[CaseReview],
 ) -> dict[str, Path]:
     parquet: Any = __import__("pyarrow.parquet", fromlist=["write_table"])  # pyright: ignore[reportAny] - optional extra
     arrow: Any = __import__("pyarrow")  # pyright: ignore[reportAny] - optional extra
     outdir.mkdir(parents=True, exist_ok=True)
     items = outdir / ITEMS_FILENAME
-    rows = _items_rows(cases, outputs, judged, spec.grading)
+    rows = _items_rows(cases, outputs, judged, spec.grading, reviews)
     parquet.write_table(arrow.Table.from_pylist(rows), str(items))
     rationales = outdir / RATIONALES_FILENAME
-    schema = arrow.schema(
-        [("item_id", arrow.string()), ("system", arrow.string()), ("rationale", arrow.string())]
-    )
+    marked = spec.grading.rubric.review_instruction is not None
+    fields: list[tuple[str, Any]] = [
+        ("item_id", arrow.string()),
+        ("system", arrow.string()),
+        ("rationale", arrow.string()),
+    ]
+    if marked:
+        fields.append((REVIEW_KEY, arrow.bool_()))
     parquet.write_table(
-        arrow.Table.from_pylist(_rationale_rows(cases, judged), schema=schema), str(rationales)
+        arrow.Table.from_pylist(
+            _rationale_rows(cases, judged, marked=marked), schema=arrow.schema(fields)
+        ),
+        str(rationales),
     )
     (outdir / REPORT_FILENAME).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     (outdir / _CARD_FILENAME).write_text(_CARD)
@@ -1163,13 +1248,14 @@ async def _execute(spec: GradeSpec, secrets: RunSecrets, writer: JsonlProgressWr
             _read_judged, results, pairs, cases, outputs, settings.rubric
         )
     async with ticking_phase(phase, "Computing metrics", stage="run"):
+        reviews = await asyncio.to_thread(_case_reviews, cases, judged, settings)
         report = await asyncio.to_thread(
-            _report, spec, cases, outputs, judged, _judge_manifest(results)
+            _report, spec, cases, outputs, judged, _judge_manifest(results), reviews
         )
     async with ticking_phase(phase, "Writing the report", stage="push"):
         outdir = results_dir(spec.run_id, name=_RESULTS_DIR_NAME)
         files = await asyncio.to_thread(
-            _write_outputs, spec, cases, outputs, judged, report, outdir
+            _write_outputs, spec, cases, outputs, judged, report, outdir, reviews
         )
     pushed: tuple[str, str | None] | None = None
     push_error: Exception | None = None
