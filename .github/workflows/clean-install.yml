@@ -167,7 +167,8 @@ jobs:
       # resolves for x86_64 and aarch64 alike, with no lockfile and no override (the drill's pins
       # test the install, not the floor), once as an installer would and once with binary wheels
       # only, and fails when the two pin different versions (a binary-only backtrack hides an
-      # sdist an installer would compile). It installs nothing.
+      # sdist an installer would compile) or either leaves out a project dependency. Every resolve
+      # shares one --exclude-newer instant. It installs nothing.
       - name: Resolve the extras with binary wheels on the published glibc floors
         if: ${{ !cancelled() }}
         env:

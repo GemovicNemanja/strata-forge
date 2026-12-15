@@ -216,6 +216,15 @@ def _no_which(name: str) -> None:
     del name
 
 
+_PYPROJECT = Path(smoke.__file__).resolve().parents[1] / "pyproject.toml"
+
+
+def _base_pins(**extra: str) -> str:
+    """A resolve's output pinning every project dependency, plus ``extra``."""
+    pins = dict.fromkeys(sorted(smoke.direct_dependencies(_PYPROJECT)), "1.0") | extra
+    return "".join(f"{name}=={version}\n" for name, version in pins.items())
+
+
 class TestGlibcFloor:
     def test_a_leg_is_held_to_its_strictest_containing_stack(self) -> None:
         assert smoke.glibc_floor_for({"serving", "storage", "hf"}, "aarch64") == (2, 34)
@@ -239,9 +248,11 @@ class TestGlibcFloor:
             "x86_64-manylinux_2_28",
             pyproject=Path("/repo/pyproject.toml"),
             index="https://pypi.org/simple",
+            exclude_newer="2026-12-15T09:00:00Z",
         )
         assert command[:4] == ["uv", "pip", "compile", "/repo/pyproject.toml"]
         pairs = dict(itertools.pairwise(command))
+        assert pairs["--exclude-newer"] == "2026-12-15T09:00:00Z"
         assert pairs["--python-platform"] == "x86_64-manylinux_2_28"
         assert pairs["--python-version"] == "3.14"
         assert pairs["--only-binary"] == ":all:"
@@ -263,6 +274,7 @@ class TestGlibcFloor:
             "x86_64-manylinux_2_28",
             pyproject=Path("/repo/pyproject.toml"),
             index="https://pypi.org/simple",
+            exclude_newer="2026-12-15T09:00:00Z",
             binary_only=False,
         )
         assert "--only-binary" not in command
@@ -300,7 +312,7 @@ class TestGlibcFloor:
     ) -> None:
         ran = self._fake_uv(
             monkeypatch,
-            lambda argv: (1, "") if "aarch64-manylinux_2_34" in argv else (0, "vllm==1\n"),
+            lambda argv: (1, "") if "aarch64-manylinux_2_34" in argv else (0, _base_pins(vllm="1")),
         )
         assert smoke.resolve_on_floor("serving,storage,hf") == 1
         assert len(ran) == 4  # an installer's and a binary-only resolve per floor
@@ -318,8 +330,8 @@ class TestGlibcFloor:
 
         def answer(argv: list[str]) -> tuple[int, str]:
             if "--only-binary" in argv:
-                return 0, "pydantic==2.14.4\nnative-ext==1.2.0\n"
-            return 0, "pydantic==2.14.4\nnative-ext==1.3.0\n"
+                return 0, _base_pins(pydantic="2.14.4", **{"native-ext": "1.2.0"})
+            return 0, _base_pins(pydantic="2.14.4", **{"native-ext": "1.3.0"})
 
         self._fake_uv(monkeypatch, answer)
         assert smoke.resolve_on_floor("storage") == 1
@@ -328,8 +340,48 @@ class TestGlibcFloor:
         assert "pydantic" not in out.split("FAIL", 1)[1].split("\n", 1)[0]
 
     def test_every_resolve_agreeing_passes(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self._fake_uv(monkeypatch, lambda argv: (0, "pydantic==2.14.4\n"))
+        self._fake_uv(monkeypatch, lambda argv: (0, _base_pins(pydantic="2.14.4")))
         assert smoke.resolve_on_floor("storage") == 0
+
+    def test_two_empty_resolves_do_not_agree_into_a_pass(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """uv exiting 0 with nothing on stdout pins nothing, and nothing equals nothing."""
+        self._fake_uv(monkeypatch, lambda argv: (0, ""))
+        assert smoke.resolve_on_floor("storage") == 1
+        out = capsys.readouterr().out
+        assert "an installer's resolve pins none of " in out
+        assert "a binary-only resolve pins none of " in out
+        assert "pydantic" in out
+
+    def test_a_resolve_missing_one_direct_dependency_fails_naming_it(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        full = _base_pins()
+        partial = "".join(line + "\n" for line in full.splitlines() if "jinja2" not in line)
+        self._fake_uv(monkeypatch, lambda argv: (0, partial if "--only-binary" in argv else full))
+        assert smoke.resolve_on_floor("storage") == 1
+        assert "a binary-only resolve pins none of jinja2" in capsys.readouterr().out
+
+    def test_every_resolve_of_a_step_shares_one_exclude_newer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ran = self._fake_uv(monkeypatch, lambda argv: (0, _base_pins()))
+        assert smoke.resolve_on_floor("serving,storage,hf") == 0
+        instants = {dict(itertools.pairwise(argv))["--exclude-newer"] for argv in ran}
+        assert len(ran) == 4
+        assert len(instants) == 1
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", instants.pop())
+
+    def test_direct_dependencies_are_the_project_dependencies_by_normalised_name(
+        self, tmp_path: Path
+    ) -> None:
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_text(
+            '[project]\ndependencies = ["Foo_Bar>=1,<2", "baz[x] ; python_version>\'3\'"]\n'
+        )
+        assert smoke.direct_dependencies(pyproject) == {"foo-bar", "baz"}
+        assert "pydantic" in smoke.direct_dependencies(_PYPROJECT)
 
     def test_the_all_leg_is_skipped_not_passed(self, capsys: pytest.CaptureFixture[str]) -> None:
         assert smoke.resolve_on_floor("all") == 0

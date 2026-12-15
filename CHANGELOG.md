@@ -39,7 +39,9 @@ to `dev`; cutting a release renames that heading to the version and its date (se
   reasons. A unit test re-derives every value from `pyproject.toml`, `uv.lock` and the source, and
   the clean install checks that a fresh torch is still the published CUDA major and that each leg's
   extras resolve afresh with binary wheels only on every published glibc floor, pinning the same
-  versions as an installer's resolve (`--resolve-on-floor`, both architectures).
+  versions as an installer's resolve (`--resolve-on-floor`, both architectures; every resolve of
+  a step reads the index as of one `--exclude-newer` instant and must pin each of the project's
+  own dependencies).
 - `strata_forge.training.memory`: a run's peak GPU memory estimated from the model's metadata
   (`config.json` plus the safetensors header or the Hub's per-dtype parameter counts; never the
   weights). `model_shape` reduces the metadata, bounded against untrusted values (at most 4,096
