@@ -46,8 +46,10 @@ Exits non-zero when any check fails, after running all of them.
 ``--resolve-on-floor EXTRAS [INDEX]`` resolves the extras afresh, without the lockfile, for every
 glibc floor ``runner_requirements()`` publishes for their stack (``x86_64`` and ``aarch64`` alike,
 whatever this job runs on): once as an installer would and once with binary wheels only (an sdist
-would need a compiler). It exits non-zero when either fails or the two pin different versions. It
-runs as its own workflow step: it reaches the package index, which the checks above never do.
+would need a compiler), every resolve held to the same ``--exclude-newer`` instant. It exits
+non-zero when either fails, either leaves out one of the project's own dependencies, or the two pin
+different versions. It runs as its own workflow step: it reaches the package index, which the
+checks above never do.
 
 ``--write-override PATH TEXT`` validates the drill's override requirements and writes them to
 ``PATH``, one per line; it needs only the standard library, so it runs before the install.
@@ -68,6 +70,7 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 import argparse
 import asyncio
 import contextlib
+import datetime
 import hashlib
 import importlib
 import importlib.metadata
@@ -81,6 +84,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import traceback
 import warnings
 from pathlib import Path
@@ -402,6 +406,7 @@ def floor_resolve_command(
     *,
     pyproject: Path,
     index: str,
+    exclude_newer: str,
     binary_only: bool = True,
 ) -> list[str]:
     """A fresh, unlocked resolve of ``extras`` for ``python_platform``.
@@ -409,14 +414,16 @@ def floor_resolve_command(
     It answers what a run's machine on that floor would face: the same specifiers, no lockfile,
     no constraints, no user config, the public index. ``binary_only`` admits wheels alone (an
     sdist would need a compiler, which the runner requirements do not publish); without it the
-    resolve is the one an installer makes, which may pick a newer version's sdist. It prints the
-    pins and installs nothing.
+    resolve is the one an installer makes, which may pick a newer version's sdist. Files uploaded
+    after ``exclude_newer`` are ignored, so resolves sharing it read the same index even when a
+    release lands between them. It prints the pins and installs nothing.
     """
     from strata_forge.compute import runner_requirements
 
     major, minor = runner_requirements().python.minimum
     command = [uv, "pip", "compile", str(pyproject), "--no-config", "--default-index", index]
     command += ["--python-version", f"{major}.{minor}", "--python-platform", python_platform]
+    command += ["--exclude-newer", exclude_newer]
     if binary_only:
         command += ["--only-binary", ":all:"]
     command += ["--no-header", "--no-annotate", "--quiet"]
@@ -437,6 +444,22 @@ def resolved_pins(text: str) -> dict[str, str]:
     return pins
 
 
+def direct_dependencies(pyproject: Path) -> set[str]:
+    """The normalised names of the project's own ``dependencies``, which every resolve pins."""
+    project = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
+    names: set[str] = set()
+    for requirement in project["dependencies"]:
+        match = re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*", requirement.strip())
+        if match is not None:
+            names.add(re.sub(r"[-_.]+", "-", match.group(0)).lower())
+    return names
+
+
+def missing_dependencies(pins: dict[str, str], required: set[str]) -> list[str]:
+    """The required names a resolve's pins leave out, sorted."""
+    return sorted(required - pins.keys())
+
+
 def pin_differences(installer: dict[str, str], binary: dict[str, str]) -> list[str]:
     """Each package the binary-only resolve settles differently from the installer's, named."""
     return [
@@ -455,7 +478,10 @@ def resolve_on_floor(extras_arg: str, index: str = _DEFAULT_INDEX) -> int:
     both architectures, whatever this job runs on, twice: as an installer resolves (sdists
     allowed) and with binary wheels only. A binary-only resolve can backtrack to an older version
     that has a wheel where an installer would take the newest version's sdist and compile it, so
-    the two must pin the same versions.
+    the two must pin the same versions. Both must also pin every one of the project's own
+    dependencies, so a resolve that printed nothing cannot agree with another that did the same,
+    and every resolve of the step shares one ``--exclude-newer`` instant, so a release published
+    between two resolves cannot make them differ.
     """
     extras = selected_extras(extras_arg)
     platforms = floor_platforms(extras)
@@ -467,6 +493,9 @@ def resolve_on_floor(extras_arg: str, index: str = _DEFAULT_INDEX) -> int:
         print("FAIL  resolve on the published glibc floor: uv is not on PATH")
         return 1
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    required = direct_dependencies(pyproject)
+    exclude_newer = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"info  resolving against the index as of {exclude_newer}")
     failures = 0
     for python_platform in platforms:
         name = f"{extras_arg} resolves with binary wheels on {python_platform}"
@@ -479,6 +508,7 @@ def resolve_on_floor(extras_arg: str, index: str = _DEFAULT_INDEX) -> int:
                     python_platform,
                     pyproject=pyproject,
                     index=index,
+                    exclude_newer=exclude_newer,
                     binary_only=binary_only,
                 ),
                 check=False,
@@ -490,6 +520,12 @@ def resolve_on_floor(extras_arg: str, index: str = _DEFAULT_INDEX) -> int:
         if installer is None or binary is None:
             which = "an installer's" if installer is None else "a binary-only"
             reason = f"{which} resolution failed on the published floor; see uv's output above"
+        elif missing := [
+            f"{which} resolve pins none of {', '.join(names)}"
+            for which, text in (("an installer's", installer), ("a binary-only", binary))
+            if (names := missing_dependencies(resolved_pins(text), required))
+        ]:
+            reason = "; ".join(missing)
         else:
             changed = pin_differences(resolved_pins(installer), resolved_pins(binary))
             reason = (

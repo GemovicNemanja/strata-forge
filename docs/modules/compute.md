@@ -1963,7 +1963,11 @@ floor, ``x86_64`` and ``aarch64`` alike, and that this pins the same versions as
 the same resolve with sdists allowed. A binary-only resolve can backtrack to an
 older version that has a wheel where an installer would take the newest
 version's sdist and compile it; the check names any package the two settle
-differently, so binary-only also means no compiler is needed. It never reads the installed wheels' tags: an installer picks the most
+differently, so binary-only also means no compiler is needed. Every resolve of
+the step passes one ``--exclude-newer`` instant, so a release published between
+two resolves cannot make them differ, and each must pin every one of the
+project's own ``dependencies``, so two resolves that printed nothing cannot
+agree into a pass. It never reads the installed wheels' tags: an installer picks the most
 specific wheel the host supports, so those measure the runner, not the floor,
 and a wheel's own ``WHEEL`` file may name a bare ``linux_x86_64`` platform even
 when it was published as ``manylinux`` (vLLM's does).

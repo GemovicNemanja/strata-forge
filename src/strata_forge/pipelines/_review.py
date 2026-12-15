@@ -14,8 +14,8 @@ ways, and ``unlisted`` / ``truncated`` say when the list falls short:
 
 - at most :data:`REVIEW_MAX_CASES` cases;
 - at most ``max_bytes`` of them as the report writes them: :data:`REVIEW_MAX_BYTES`, or less when
-  the rest of the report leaves less room under :data:`REPORT_READ_MAX` (what strata-server reads
-  of a ``metrics.json``), so the block never makes a readable report unreadable; with no room it
+  the rest of the report leaves less room under :data:`REPORT_READ_MAX` (what a control plane
+  reads of a ``metrics.json``), so the block never makes a readable report unreadable; with no room it
   lists nothing. For short ids the byte cap binds well before the case cap;
 - an id longer than :data:`REVIEW_MAX_ID_CHARS` is never listed (an id column holding text would
   otherwise copy it into a file read without the row-level checks), only counted.
@@ -53,7 +53,7 @@ REVIEW_RULE = "strata.eval.review/v1"
 REVIEW_MAX_CASES = 10_000
 REVIEW_MAX_BYTES = 1024 * 1024
 REVIEW_MAX_ID_CHARS = 128
-#: The most of a ``metrics.json`` strata-server reads; a larger report is not judged at all.
+#: The most of a ``metrics.json`` a control plane reads; a larger report is not judged at all.
 REPORT_READ_MAX = 4 * 1024 * 1024
 #: Room kept under :data:`REPORT_READ_MAX` for the block's own keys and the report's growth.
 _REPORT_MARGIN = 64 * 1024
