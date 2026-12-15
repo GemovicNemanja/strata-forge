@@ -8,6 +8,8 @@ to `dev`; cutting a release renames that heading to the version and its date (se
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-15
+
 ### Added
 
 - Evaluation reports name the cases a person should review: a top-level `review` block in
@@ -112,7 +114,8 @@ to `dev`; cutting a release renames that heading to the version and its date (se
   `saves/<split>/manifest.json` (kind `dataset_save`) and the card with the split's `data_files`
   merged into the card's default config; every other split carries over. The output repo may be a
   source (a new version of a dataset, its head still the pinned commit); an existing split is
-  replaced only when the save read it. Every source file must belong to its declared split at its
+  replaced only when the save read it through the config it writes into (reading `train` of
+  another config grants nothing). Every source file must belong to its declared split at its
   commit (the card's `data_files`, matched without backtracking, else Hub shard naming at the full
   path). The engine
   runs with external access off, only the downloaded files and the output directory allowed, a
@@ -899,7 +902,8 @@ to `dev`; cutting a release renames that heading to the version and its date (se
 
 The first release this changelog records. Earlier history is in the git log.
 
-[Unreleased]: https://github.com/GemovicNemanja/strata-forge/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/GemovicNemanja/strata-forge/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/GemovicNemanja/strata-forge/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/GemovicNemanja/strata-forge/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/GemovicNemanja/strata-forge/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/GemovicNemanja/strata-forge/compare/v0.6.0...v0.7.0
